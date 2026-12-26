@@ -16,7 +16,8 @@ typedef bool (*a64_fetch_fn)(void *ctx, uint64_t pc, uint32_t *insn);
  * most `budget` instructions over straight-line code, B to its target and B.cond, CBZ/CBNZ and
  * TBZ/TBNZ both ways, and into the target of a BL reached with x8 unwritten (nested at most four deep;
  * x8 is caller-saved, so the path ends after the call). x8 read as a base register or source operand
- * on some path before any write to it answers true. A path ends without a read at a write to x8 (also
+ * on some path before any write to it answers true, and so does a stub (BR x16, BRAA x16, x17) reached by
+ * a call or jump with x8 unwritten: its function in another image gets x8. A path ends without a read at a write to x8 (also
  * w8), a BLR, an indirect branch or return, a system or exception instruction, an instruction this
  * walk does not classify that names register 8 in a register field, the edge of what fetch allows, or
  * the budget. Hints (NOP, PACIBSP, BTI, ...) and barriers are neutral.

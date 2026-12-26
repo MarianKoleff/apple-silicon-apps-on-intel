@@ -37,12 +37,19 @@
  * later add's offset (within 16 instructions, same base register) lands on
  * a candidate function counts, whatever happens in between.
  *
+ * LOCAL FIX: nothing is rewritten in a program written in Go. There a function pointer in data is also the
+ * function's identity: the Go runtime looks its value up in the program's own table (stack traces, starting a
+ * goroutine, the check of runtime.text at start, which stopped the program: "minpc or maxpc invalid").
+ *
  * Skipped: __mod_init_func/__mod_term_func (only hao reads them), slots
  * outside the __DATA and __AUTH segments. Off with HAO_NO_FIXUP_THUNKS=1
  * (an ordinary process), or in a HAO_TEST_SWITCHES build with boot argument
  * hao_no_fixup_thunks=1.
  */
+#include <immintrin.h>
+#include "hao/cpufeat.h"
 #include "hao/runtime.h"
+#include "hao/parallel.h"
 #include <mach-o/loader.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +81,42 @@ static inline int64_t sext21(uint32_t v) { return (int64_t)((uint64_t)v << 43) >
  * materializes with adr, or adrp followed within 16 instructions by
  * add Xd, Xn, #imm12 on the adrp's register, or a direct Swift computed-keypath
  * identity materializes in read-only data. */
+/* LOCAL: the search below without its bookkeeping. Few of the ADR and ADRP (one instruction in twenty) name a page
+ * between the first and the last function in the list; only those are followed. An ADD belongs to the last ADRP into
+ * its source register, at most 16 instructions back. */
+__attribute__((target("avx2"))) static void taken_scan(uint64_t a, const uint32_t *w, uint64_t from, uint64_t to, uint64_t n, const uint64_t *fn, size_t nfn, uint8_t *taken)
+{
+    const __m256i mask = _mm256_set1_epi32(0x1F000000), adr = _mm256_set1_epi32(0x10000000);
+    const uint64_t lo = fn[0], hi = fn[nfn - 1];
+    for (uint64_t i = from; i < to; i += 8) {
+        uint32_t last[8];
+        const uint32_t *v = w + i;
+        if (n - i < 8) { memset(last, 0, sizeof last); memcpy(last, v, (n - i) * 4); v = last; }
+        unsigned hit = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i *)v), mask), adr)));
+        for (; hit; hit &= hit - 1) {
+            uint64_t j = i + (unsigned)__builtin_ctz(hit), pc = a + 4 * j;
+            uint32_t x = w[j], imm = ((x >> 29) & 3) | (((x >> 5) & 0x7FFFF) << 2);
+            if (!(x >> 31)) {                                                 /* ADR */
+                long k = find_u64(fn, nfn, pc + (uint64_t)sext21(imm));
+                if (k >= 0) taken[k] = 1;
+                continue;
+            }
+            uint64_t page = (pc & ~0xFFFull) + ((uint64_t)sext21(imm) << 12);
+            if (page + 0xFFF < lo || page > hi) continue;
+            for (uint64_t q = j + 1; q < n && q <= j + 16; q++) {
+                uint32_t y = w[q];
+                if ((y & 0x9F00001Fu) == (0x90000000u | (x & 31))) break;    /* another ADRP into the register */
+                if ((y & 0xFFC003E0u) != (0x91000000u | (x & 31) << 5)) continue;
+                long k = find_u64(fn, nfn, page + ((y >> 10) & 0xFFF));
+                if (k >= 0) taken[k] = 1;
+            }
+        }
+    }
+}
+
+typedef struct { uint64_t a, n; const uint32_t *w; const uint64_t *fn; size_t nfn; uint8_t *taken; } taken_job;
+static void taken_part(void *ctx, uint64_t lo, uint64_t hi) { taken_job *j = ctx; taken_scan(j->a, j->w, lo, hi, j->n, j->fn, j->nfn, j->taken); }
+
 void hao_fnslots_address_taken(hao_image *img, const uint64_t *fn, size_t nfn, uint8_t *taken)
 {
     /* A computed Swift key path can name its identity directly by rel32 or
@@ -103,6 +146,12 @@ void hao_fnslots_address_taken(hao_image *img, const uint64_t *fn, size_t nfn, u
         uint64_t a = img->sects[s].addr, n = img->sects[s].size / 4;
         if (!hao_image_for_code(a)) continue;
         const uint32_t *w = hao_code_ptr(a);   /* the section lies in one image: one alias */
+        if (!nfn) continue;
+        if (hao_cpu_features() & HAO_CPU_AVX2) {    /* LOCAL: the same, eight at a time, on several processors */
+            taken_job j = {a, n, w, fn, nfn, taken};
+            hao_parallel(n, 1u << 18, taken_part, &j);
+            continue;
+        }
         uint64_t page[32];
         uint64_t at[32];
         memset(at, 0xff, sizeof at);
@@ -138,6 +187,14 @@ static int section_of(hao_image *img, uint64_t a, int *last)
     return -1;
 }
 
+/* linked by Go: __go_buildinfo (since 1.13) or the function table, __gopclntab (moved and renamed later) */
+static bool written_in_go(const hao_image *img)
+{
+    for (int s = 0; s < img->nsects; s++)
+        if (!strcmp(img->sects[s].sect, "__go_buildinfo") || !strcmp(img->sects[s].sect, "__gopclntab")) return true;
+    return false;
+}
+
 void hao_fnslots_image(hao_image *img)
 {
     size_t n = img->nfnslots;
@@ -145,6 +202,11 @@ void hao_fnslots_image(hao_image *img)
     img->fnslots = NULL;
     img->nfnslots = img->capfnslots = 0;
     if (!n || !enabled()) { free(slots); return; }
+    if (written_in_go(img)) {
+        if (hao_verbose) fprintf(stderr, "hao: %s: written in Go, %zu function-pointer slots kept\n", img->path, n);
+        free(slots);
+        return;
+    }
     st_images++;
 
     /* distinct targets, then the address-taken ones among them */

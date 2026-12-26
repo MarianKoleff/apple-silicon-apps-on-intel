@@ -57,7 +57,7 @@
  * before it is used or recorded, so a cache names only what its code can
  * contain, and a build that consults no new bit makes the same cache on
  * every host that has these. */
-#define HAO_CPU_JIT        (HAO_CPU_AES | HAO_CPU_PCLMUL)
+#define HAO_CPU_JIT        (HAO_CPU_AES | HAO_CPU_PCLMUL | HAO_CPU_FMA | HAO_CPU_AVX2)   /* LOCAL: FMA, AVX2 */
 
 /* The raw registers the word is computed from (for tests). */
 typedef struct {

@@ -341,6 +341,14 @@ bool hao_ioreg_interpose(const char *name, uint64_t *addr);
 void hao_ioreg_interpose_names(hao_name_fn cb, void *ctx);
 bool hao_hostcpu_interpose(const char *name, uint64_t *addr);   /* hostcpu.c: an arm64e host for guests */
 void hao_hostcpu_interpose_names(hao_name_fn cb, void *ctx);
+bool hao_hostcpu_real(void);                                   /* the guest is told the machine's own processor */
+/* LOCAL ADDITION: pagesize.c, 16 KB pages for guests */
+#define HAO_GUEST_PAGE 0x4000
+bool hao_guest_page_bigger(void);
+bool hao_pagesize_interpose(const char *name, uint64_t *addr);
+void hao_pagesize_interpose_names(hao_name_fn cb, void *ctx);
+bool hao_page_variable(const char *name, uint64_t *addr);      /* vm_page_size and its kin */
+void hao_page_sysctl(const char *name, const int *mib, size_t miblen, void *old, const size_t *oldlen);
 bool hao_machthread_interpose(const char *name, uint64_t *addr);   /* machthread.c: arm64 thread-state flavors */
 void hao_machthread_interpose_names(hao_name_fn cb, void *ctx);
 bool hao_apilayout_interpose(const char *name, uint64_t *addr);   /* apilayout.c: C API data layouts */

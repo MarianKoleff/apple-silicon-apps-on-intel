@@ -7,6 +7,7 @@
  *   x86_64: rax = class<<24 | number, rdi rsi rdx r10 r8 r9 + stack,
  *           carry set on error, results rax/rdx
  */
+#include "hao/macho.h"
 #include "hao/runtime.h"
 #include <mach/mach.h>
 #include <dlfcn.h>
@@ -150,11 +151,23 @@ void hao_guest_svc(hao_thread *t)
     }
     uint64_t rdx = 0;
     int err = 0;
+    /* LOCAL: as interpose.c host_prot: the guest's executable memory is not the host's */
+    uint64_t gprot = args[2], gflags = args[3], gprot4 = args[4], gprot5 = args[5];
+    if ((xnum >> 24) == 2 && (bsd == SYS_mmap || (bsd == SYS_mprotect && !hao_image_for_addr(args[0])))) {
+        if (args[2] & PROT_EXEC) args[2] = (args[2] & ~(uint64_t)PROT_EXEC) | PROT_READ;
+        if (bsd == SYS_mmap) args[3] &= ~(uint64_t)MAP_JIT;
+    } else if ((xnum >> 24) == 1 && (mach_port_t)args[0] == mach_task_self()) {
+        if (bsd == 14 && !args[3] && (args[4] & VM_PROT_EXECUTE) && !hao_image_for_addr(args[1])) args[4] = (args[4] & ~(uint64_t)VM_PROT_EXECUTE) | VM_PROT_READ;
+        if (bsd == 15 && (args[5] & VM_PROT_EXECUTE)) args[5] = (args[5] & ~(uint64_t)VM_PROT_EXECUTE) | VM_PROT_READ;
+    }
     long r = hao_raw_syscall(xnum, args, &rdx, &err);
+    args[2] = gprot; args[4] = gprot4; args[5] = gprot5;
+    if (bsd == SYS_mmap && (xnum >> 24) == 2) args[3] = gflags;
     if (vm_addr && r == KERN_SUCCESS) memcpy(vm_addr, &vm_snap, sizeof vm_snap);   /* raw_vm_guarded's copy, back */
     if (env) munmap(env, envlen);
     /* executable pages the guest maps itself hold arm64 code (interpose.c, as for libc's mmap) */
     if (!err && (xnum >> 24) == 2) {
+        if (bsd == SYS_mmap || bsd == SYS_munmap) hao_guest_vm_placed(bsd == SYS_mmap ? (uint64_t)r : args[0], args[1], bsd == SYS_mmap);   /* LOCAL ADDITION */
         if (bsd == SYS_mmap) hao_guest_vm_note((uint64_t)r, args[1], (args[2] & PROT_EXEC) || (args[3] & MAP_JIT));
         else if (bsd == SYS_munmap) hao_guest_vm_note(args[0], args[1], false);
         else if (bsd == SYS_mprotect && (args[2] & PROT_EXEC)) hao_guest_vm_note(args[0], args[1], true);
@@ -164,6 +177,7 @@ void hao_guest_svc(hao_thread *t)
          * map_trap is the six-argument anonymous form: current protection is
          * arg5, not the full mach_vm_map routine's stack argument. Only use
          * the address snapshot the kernel actually received. */
+        if (((bsd == 10 || bsd == 15) && vm_addr) || bsd == 12) hao_guest_vm_placed(bsd == 12 ? args[1] : vm_snap, args[2], bsd != 12);   /* LOCAL ADDITION */
         if ((bsd == 10 || bsd == 15) && vm_addr)
             hao_guest_vm_note(vm_snap, args[2], bsd == 15 && (args[5] & VM_PROT_EXECUTE));
         else if (bsd == 12) hao_guest_vm_note(args[1], args[2], false);

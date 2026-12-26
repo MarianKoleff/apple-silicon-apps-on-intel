@@ -228,7 +228,7 @@ __attribute__((noinline)) static int receiver_empty_bits(const void *type, const
     memset(scratch,0xa5,(size_t)v->stride);
     inject(scratch,1,type);
     uint64_t word; memcpy(&word,(const char *)scratch + plan->offset,8);
-    int ok = (word == 1 || word == 2) && tag(scratch,type) == 1;
+    int ok = (word == plan->consumed - 1u || word == 2 * (plan->consumed - 1ull)) && tag(scratch,type) == 1;
     free(scratch); /* A nil value owns no payload to destroy. */
     if (ok) *bits = word;
     return ok;
@@ -260,7 +260,7 @@ static unsigned existential_metatype_tables(const void *type)
 /* This follows only the selected XI path. It does not certify compatibility
  * of any live payload and must not be used to copy one. The path is followed
  * iteratively, as deep as it goes (Common.h caps): each Optional level
- * consumes one inhabitant of the level below (at most two in all), each
+ * consumes one inhabitant of the level below (at most HAO_SV_XI_LEVELS), each
  * struct or tuple level selects its first most-inhabited field, and a leaf
  * rule (selected_leaf) says where its own inhabitants lie. A field lies
  * inside its parent, so the word lies inside every level once it lies
@@ -269,12 +269,12 @@ static int selected_leaf(reflection *r, const void *type, uintptr_t kind, empty_
 static int selected_walk(reflection *r, const void *type, empty_plan *out, unsigned depth)
 {
     uint64_t top = 0, offset = 0, last_size = 0, last_at = 0;
-    unsigned consumed = 0;
+    unsigned consumed = 0, owned = 0;
     int structs = 0;
     for (;; ++depth) {
         if (depth > HAO_SV_DEPTH_LIMIT || guest_laid_listed(type)) return 0;   /* declared differently on arm64 */
         uintptr_t kind = r->kind(type);
-        if (kind != 0x200 && kind != 0x202 && kind != 0x301 && kind != 0x305 && kind != 0x303 && kind != 0 &&
+        if (kind != 0x200 && kind != 0x201 && kind != 0x202 && kind != 0x301 && kind != 0x305 && kind != 0x303 && kind != 0 &&
             kind != 0x304 && kind != 0x306 && kind != 0x307) return 0;
         const void *const *m = type;
         const witnesses *v = vwt(type);
@@ -285,17 +285,29 @@ static int selected_walk(reflection *r, const void *type, empty_plan *out, unsig
         if (!found) return 0;
         if (found > 0) {
             if (structs && (leaf.offset > last_size - 8 || last_at > last_size - 8 - leaf.offset)) return 0;
-            *out = (empty_plan){top, offset + leaf.offset, consumed};
+            *out = (empty_plan){top, offset + leaf.offset, consumed, owned};
             return 1;
         }
         if (kind == 0x202) {
             if (m[1] != r->optional) return 0;
             const witnesses *payload = vwt(m[2]);
-            if (!payload->extra || payload->extra - 1 != v->extra || payload->size != v->size || ++consumed > 2) return 0;
+            if (!payload->extra || payload->extra - 1 != v->extra || payload->size != v->size || ++consumed > HAO_SV_XI_LEVELS) return 0;
             type = m[2];
             continue;
         }
+        if (kind == 0x201) {
+            /* LOCAL ADDITION: an app's enum with one case that holds data (Position<ID> { case at(id: ID, offset:
+             * CGFloat); case bottom }): its N other cases are the payload's first N inhabitants left, the Optionals
+             * around it take the next ones. An app crashed on "2", its list's scroll position in two Optionals. */
+            const void *single;
+            unsigned empty_cases;
+            if (!guest_single_payload_enum(type,&single,&empty_cases) || empty_cases > HAO_SV_XI_LEVELS ||
+                (consumed += empty_cases) > HAO_SV_XI_LEVELS) return 0;
+            type = single;
+            continue;
+        }
         if (r->known_layout && !r->known_layout(type)) return 0;
+        if (kind == 0x200 && m[1] && !hao_image_for_addr((uint64_t)(uintptr_t)m[1]) && !native_frozen_type(type)) owned = 1;
         intptr_t count = r->count(type);
         if (count < 1 || count > HAO_SV_FIELD_LIMIT) return 0;
         const void *best = NULL;
@@ -458,11 +470,12 @@ static int discover(const void *type, empty_plan *out, int existentials)
 
 int discover_empty_plan(const void *type, empty_plan *out) { return discover(type, out, 0); }
 int discover_witness_plan(const void *type, empty_plan *out) { return discover(type, out, 1); }
+int nil_receiver_bits(const void *type, const empty_plan *plan, uint64_t *bits) { return receiver_empty_bits(type,plan,bits); }
 
 int initialize_empty(void *destination, const void *source, const void *type, int arm)
 {
     empty_plan plan;
-    if (!discover_empty_plan(type, &plan)) return 0;
+    if (!discover_empty_plan(type, &plan) || plan.consumed > 2) return 0;
     uintptr_t d = (uintptr_t)destination, s = (uintptr_t)source;
     if (!d || !s || (d >= s ? d - s : s - d) < plan.size) return 0;
     uint64_t word;
@@ -606,13 +619,13 @@ static int selected(reflection *r, const void *type, empty_plan *out, unsigned d
     uint64_t key[3] = {(uint64_t)(uintptr_t)type, gen, (uint64_t)(uintptr_t)r->known_layout};
     const uint64_t *e = gen ? hao_gmap_get(&selections,key) : NULL;
     if (e) {
-        if (e[3]) *out = (empty_plan){e[4], e[5], (uint32_t)e[6]};
+        if (e[3]) *out = (empty_plan){e[4], e[5], (uint32_t)e[6], (uint32_t)(e[6] >> 32)};
         return (int)e[3];
     }
     empty_plan p = {0, 0, 0};
     int ok = selected_walk(r,type,&p,0);
     if (ok) *out = p;
-    uint64_t value[4] = {(uint64_t)ok, p.size, p.offset, p.consumed};
+    uint64_t value[4] = {(uint64_t)ok, p.size, p.offset, p.consumed | (uint64_t)p.owned << 32};
     if (gen && type && gen == walk_memo_generation()) reflect_remember(&selections,key,value,4);
     return ok;
 }
@@ -1681,22 +1694,42 @@ static int receiver_nil(reflection *r, const void *type, uint64_t at, uint64_t n
     return ok;
 }
 
+/* LOCAL ADDITION: does WORD hold the outer nil of an Optional whose nil is a pointer word's inhabitant number
+ * CONSUMED - 1 (k is the word k on arm64, 2k on x86_64)? With one or two levels either encoding is told apart. With
+ * more, an even word can be this nil written by guest code or an inner one written by native code: SOURCE decides
+ * (native code makes this nil as RECEIVER, which is arm64's where guest witnesses do the writing). A struct with an
+ * optional first field, itself optional, in a pair that is optional has three levels already. -1: not decidable. */
+int pointer_nil_word(uint64_t word, unsigned consumed, int source, uint64_t receiver)
+{
+    uint64_t arm = consumed - 1u, x86 = 2 * arm;
+    if (consumed == 1) return word == 0;
+    if (consumed == 2) return word == 1 || word == 2;
+    if (word == x86) return 1;
+    if (word != arm) return 0;
+    if ((arm & 1) || source == HAO_SV_SOURCE_GUEST || receiver == arm) return 1;
+    return source == HAO_SV_SOURCE_NATIVE ? 0 : -1;
+}
+
 /* An Optional TYPE whose nil is the pointer-word extra inhabitant PLAN
- * describes (consumed 1 or 2: XI0 0 on both, XI1 1 on arm64 and 2 on
- * x86_64, so either encoding is recognized): its nil is a patch into the
+ * describes (XI0 0 on both, XI k k on arm64 and 2k on x86_64,
+ * pointer_nil_word): its nil is a patch into the
  * receiving witness set's encoding, anything else a present payload. */
 static int pointer_xi_nil(reflection *r, const void *type, const empty_plan *plan, const unsigned char *value,
                                uint64_t base, empty_patch *out, unsigned capacity, unsigned *used, unsigned depth)
 {
-    if (!plan->consumed || plan->consumed > 2 || plan->offset > vwt(type)->size - 8) return 0;
+    if (!plan->consumed || plan->consumed > HAO_SV_XI_LEVELS || plan->offset > vwt(type)->size - 8) return 0;
     uint64_t word; memcpy(&word, value + plan->offset, 8);
-    if (plan->consumed == 1 ? word == 0 : (word == 1 || word == 2)) {
+    uint64_t receiver = 0;
+    bool asked = plan->consumed > 2 && word == plan->consumed - 1u;
+    if (asked && !receiver_bits(r,type,plan,&receiver)) return WRONG(r);
+    int nil = pointer_nil_word(word,plan->consumed,plan->owned ? HAO_SV_SOURCE_NATIVE : r->source,receiver);
+    if (nil < 0) return 0;   /* unknown source: not certified */
+    if (nil) {
         if (*used == capacity) return WRONG(r);
         /* Native generic containers may delegate to ARM field witnesses.
          * Their receiving encoding comes from the actual witness set,
          * independently of both the process architecture and source bits. */
-        uint64_t receiver;
-        if (!receiver_bits(r,type,plan,&receiver)) return WRONG(r);   /* a nil to convert, no encoding to convert to */
+        if (!asked && !receiver_bits(r,type,plan,&receiver)) return WRONG(r);   /* a nil to convert, no encoding to convert to */
         out[(*used)++] = (empty_patch){base + plan->offset, word, receiver, plan->consumed, plan->consumed - 1u};
         return 1;                     /* inactive payload must remain opaque */
     }
@@ -2502,6 +2535,8 @@ static int collect_body(reflection *r, const void *type, uintptr_t kind, const u
                  * own witnesses store and read its empty cases through them,
                  * in the native encoding (XI k is the word 2k on x86_64 for
                  * a pointer): compared with the words those witnesses make. */
+                /* LOCAL ADDITION: or in arm64's, where guest code wrote it inline or asked through field_tag. */
+                if (word >= first && word < first + empty_cases) { r->passes |= HAO_SV_PASS_INACTIVE; return 1; }
                 int found = native_empty_case(writer,inner.offset - writer_at,empty_cases,word);
                 if (found < 0) return leaf(r,type,value);   /* no word made: not known */
                 if (found < (int)empty_cases) { r->passes |= HAO_SV_PASS_INACTIVE; return 1; }

@@ -4,6 +4,7 @@
 
 #include "hao/cpu.h"
 #include "hao/macho.h"
+#include "hao/parallel.h"
 #include "hao/code.h"
 #include "hao/gmap.h"
 #include <setjmp.h>
@@ -44,7 +45,7 @@ typedef struct hao_seg {
     const struct hao_plan *nc_plan;
     uint64_t nc_target, nc_key, nc_x1, nc_gen;
     bool nc_hit;
-    uint64_t async_target;  /* guest continuation of the pending native async tail call */
+    uint64_t async_target;  /* guest continuation of the pending native async tail call; 1: any guest function it jumps to */
     bool async_resume;  /* native_step resumes the guest continuation at cpu.pc */
     uint8_t sync_state;  /* HAO_SYNC_*: whether SIGSEGV or SIGBUS is blocked in this segment (hao_probe_safe) */
 } hao_seg;
@@ -65,7 +66,9 @@ typedef struct hao_eh_rec {
 #define HAO_JIT_JC_SLOTS 2048   /* a power of two */
 #define HAO_JIT_JC_VICTIMS 64
 #define HAO_JIT_JC_WORDS (3 * HAO_JIT_JC_SLOTS + HAO_JIT_JC_VICTIMS)
-#define HAO_NCACHE_SLOTS 256    /* a power of two */
+#define HAO_NCACHE_BITS 10
+#define HAO_NCACHE_SLOTS (1 << HAO_NCACHE_BITS)     /* LOCAL: 256 were too few for a large app */
+#define HAO_SITE_SLOTS 512
 #define HAO_STEP_RING 16        /* a power of two */
 #ifdef HAO_XCODE27_SETTINGS_NIL_RING
 #define HAO_SWIFT_MADE_RING 4096  /* Xcode Settings SwiftUI callback bursts */
@@ -128,6 +131,10 @@ typedef struct hao_thread {
     uint32_t nh_deferred;      /* SIGSEGV/SIGBUS sent (not faults) while such a handler ran: raised after it */
     uint64_t nh_defer_rip;     /* where the last one was deferred */
     siginfo_t sig_info[NSIG];  /* siginfo of each pending signal */
+    uint32_t sig_step;         /* LOCAL: taken inside a guest instruction, delivered at the next one's start (signals.c hao_signal_step) */
+    uint32_t sig_nostep;       /* LOCAL: that start was not reached: deliver where the thread stands */
+    uint32_t sig_steps;        /* LOCAL: processor instructions single-stepped for them */
+    uint32_t sig_again;        /* LOCAL: the handler moved pc where that cannot be done: to deliver once more */
     /* the thread's signal mask blocks SIGSEGV or SIGBUS (set when the state is
      * created, kept by libhao_identity's pthread_sigmask/sigprocmask
      * interposers): hao_probe_read8 must not fault then */
@@ -143,6 +150,9 @@ typedef struct hao_thread {
     /* ncache_owner: 0, or the segment depth (depth) of the cache store in progress on this thread, set and
      * cleared by single stores (a signal handler on top of it neither probes nor stores); ncache_wseq:
      * completed stores, so a probe a handler's store interrupted sees the change */
+    /* LOCAL: call sites (return address, native Swift function) found to need nothing for arguments on the stack
+     * (hao_swift_site_plain: an answer that never changes) */
+    struct { uint64_t lr, pc; } site_plain[HAO_SITE_SLOTS];
     int ncache_owner;
     uint32_t ncache_wseq;
     /* runtime.c native_step: the last HAO_STEP_RING native calls and traps of this thread (target, lr,
@@ -158,6 +168,7 @@ typedef struct hao_thread {
     /* runtime.c callback_plain / callback_swift_run: the guest function native code is calling (0: none),
      * for the same records; a nested callback's is restored when it returns */
     uint64_t callback_guest;
+    uint64_t stack_low_at;     /* LOCAL ADDITION: below this native sp the stack is nearly used up (hao_run); 0: not watched */
 } hao_thread;
 
 /* Frames at segment depth `depth` and deeper were abandoned (a nonlocal jump or an exception): a cache
@@ -528,6 +539,8 @@ void hao_signals_stats(void);
 void hao_signals_fork_child(void);   /* the disposition lock */
 void hao_vafmt_fork_child(void);     /* vafmt.c: constant formats being made */
 bool hao_signal_forward(int sig, siginfo_t *info, void *uc);
+bool hao_signal_step(int sig, ucontext_t *uc);   /* LOCAL */
+bool hao_signal_trap_is_ours(const struct sigaction *a);   /* LOCAL */
 /* on_fault gives up on a fault: SIG_DFL, the signal and SIGILL/SIGTRAP unblocked (also in the
  * context the kernel restores), a sent signal raised again: the default action is certain */
 void hao_signal_giveup(int sig, const siginfo_t *info, ucontext_t *uc);
@@ -558,6 +571,7 @@ bool hao_probe_safe(const hao_thread *t);
  * xnu turns a protection fault into SIGSEGV with SIG_DFL forced (handle_ux_exception) */
 bool hao_probe_addr_ok(uint64_t a);
 /* a lies in [user_stack - MAXSSIZ, user_stack): the main thread's stack and its guard reservation (known bounds only) */
+void hao_main_stack_window(uint64_t *lo, uint64_t *size);
 bool hao_in_main_stack_window(uint64_t a);
 bool hao_main_stack_live(uint64_t a, uint64_t n);   /* signals.c: in the calling main thread's live frames */
 /* Nonempty, nonoverflowing word spans: aligned, or one unaligned word wholly
@@ -605,6 +619,7 @@ void *hao_jit_translate(uint64_t pc);   /* host tests: translate, do not run; NU
  * false if host_pc is not in a translated block. *flags_in_host: the guest
  * NZCV lives in host RFLAGS there, not in cpu.flags. */
 bool hao_jit_locate(uint64_t host_pc, uint64_t *guest_pc, bool *flags_in_host);
+bool hao_jit_stub_state(const _STRUCT_X86_THREAD_STATE64 *hs, uint64_t *guest_pc, bool *flags_in_host);   /* LOCAL: jit.c */
 /* The same, and where each guest register x0..x30, SP (31) is held besides
  * hao_cpu.x there: xhost[k] is the x86 register number (jit.c's register
  * cache keeps some in r9-r11 and r13-r15) or -1; registers that share one
@@ -612,6 +627,10 @@ bool hao_jit_locate(uint64_t host_pc, uint64_t *guest_pc, bool *flags_in_host);
  * the code resumes. *at_start: nothing of the guest instruction has run
  * yet, so it can be restarted from the dispatcher instead. xhost is all -1
  * when false. */
+/* LOCAL: which V registers each xmm register has the value of there: full, a set (all 128 bits); low: -1, or one, of whose value it
+ * has the low 8 bytes (32 added) or 4, and zero above */
+typedef struct { uint32_t full[16]; int8_t low[16]; } hao_vregs_at;
+bool hao_jit_locate_vregs(uint64_t host_pc, hao_vregs_at *v);
 bool hao_jit_locate_regs(uint64_t host_pc, uint64_t *guest_pc, bool *flags_in_host, int8_t xhost[32], bool *at_start);
 bool hao_aot_mapped_address(uint64_t addr);   /* mapped AOT text or its metadata (jit.c) */
 bool hao_aot_mapped_text(uint64_t addr);      /* mapped AOT text: translated code outside the arena */
@@ -662,6 +681,7 @@ bool hao_wx_stub_follow(uint64_t pc, uint64_t *r10, uint64_t *r11, bool *xor10);
 /* blocks.c */
 void hao_thunk_native_args(hao_thread *t);
 void hao_thunk_native_blocks(hao_thread *t);
+void hao_thunk_native_blocks_in(hao_thread *t, unsigned regs);        /* LOCAL: hao_sig_pointer_regs */
 void hao_thunk_native_code_slots(hao_thread *t, unsigned slots);   /* typed slots (hao_sig_msgsend_facts) */
 void hao_blocks_register_image(hao_image *img);
 bool hao_blocks_heal(uint64_t a0, uint64_t target);
@@ -772,15 +792,21 @@ void *hao_swift_viewself_call(const hao_cpu *c, uint64_t native);
  * gives one (at most HAO_SITEPACK_MAX entries, offsets past 255), or 0 when the
  * word copy is right or unproven. */
 #define HAO_SITEPACK_MAX 64
+#define HAO_NATIVE_STACK_WORDS 16   /* guest stack words a native call without a layout gets (runtime.c native calls) */
+bool hao_swift_site_plain(const hao_cpu *c, uint64_t native, bool packed);   /* LOCAL */
 int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t *width);
 uint64_t hao_swift_float16_description(const char *name, void *constructor);
 void *hao_swift_float16_array(void);
+bool hao_swift_core_import(void *handle, const char *name, uint64_t *addr, bool *data);   /* LOCAL ADDITION */
 void hao_swift_note_dispatch_thunk(const char *gname, uint64_t native);
 int hao_swift_callee_stack_slots(uint64_t native);   /* SysV stack arguments past x6, x7 its code reads; -1 not shown */
 /* interpose.c: a page the guest mapped or made executable itself (POSIX
  * or Mach VM calls): arm64 code generated at run time, which hao does not run */
 bool hao_guest_exec_mapped(uint64_t a);
+
 void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec);   /* the guest mapped [a, a+n): executable or not */
+void hao_guest_vm_placed(uint64_t a, uint64_t n, bool there);   /* LOCAL ADDITION: the guest mapped it itself, or gave it back */
+uint64_t hao_guest_vm_giveback(uint64_t a, uint64_t n);         /* how much of what the guest gives back belongs to it */
 void hao_interpose_fork_child(void);
 static inline bool hao_swift_async_kind(char k) { return k == 'b' || k == 'h' || k == 'H' || k == 't' || k == 'T'; }
 /* fnslots.c */
@@ -854,6 +880,7 @@ bool hao_call_native_parsed(hao_cpu *c, uint64_t fn, const void *sig, const char
  * exact (hao_sig_simple); *codeslots: the arm64 argument slots holding code ('^?' function pointers, '@?'
  * blocks, such fields of by-value aggregates; hao/bridge.h argmask bits), *fnret: a '^?' result,
  * *memret: x86_64 returns the result through a hidden pointer (the _stret ABI) */
+unsigned hao_sig_pointer_regs(const void *sig);
 void hao_sig_msgsend_facts(const void *sig, bool *simple, unsigned *codeslots, bool *fnret, bool *memret);
 uint64_t hao_guest_entry_for_exact_sig(uint64_t guest, const char *enc);
 uint64_t hao_guest_entry_for_sig(uint64_t guest, const char *enc);
@@ -870,6 +897,9 @@ static inline uint64_t hao_guest_of_entry(uint64_t a)
     return g ? g : hao_swiftmeta_island_target(a);
 }
 bool hao_aot_load(hao_image *im);
+/* LOCAL (ahead.inc): the list of blocks a program of this kind asked for before, and making them on other processors */
+void hao_ahead_open(const char *path, int argc, char **argv);
+extern void (*hao_ahead_start)(hao_image *), (*hao_ahead_stop)(hao_image *);
 /* AOT use records (HAO_AOT_USE, aot_use.c): set up once before the first image is initialised; one record per image */
 void hao_aot_use_init(void);
 void hao_aot_use_image(hao_image *im);
@@ -902,5 +932,7 @@ void hao_swmd_foreign_note(uintptr_t candidate, uintptr_t answer, uintptr_t stat
  * the process has none (no version 3 provider, or nothing deferred). */
 bool hao_swmd_first_requests(char *line, size_t size);
 void hao_swift_objects_stats(void);
+
+void hao_note(const char *what);   /* one line in crashes.log */
 
 #endif

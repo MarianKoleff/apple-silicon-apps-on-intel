@@ -159,9 +159,7 @@ Lnative_call_ret:               /* return address; see callee_pop in runtime.c *
 3:  /* native callee returned with rsp/rbp different from the call site
      * (debug report). rbp is callee-saved and stays as returned; the
      * epilogue at 4 recomputes rsp from it. */
-    movq  %rbx, %rdi
-    movq  %rsp, %rsi
-    movq  %rbp, %rdx
+    movq  %rsp, %r10
     leaq  -48(%rbp), %rsp       /* below the saved registers, 16-aligned */
     subq  $64, %rsp             /* results: xmm0-3 (getenv may use SSE), rax rdx rcx r8 */
     movdqu %xmm0, 0(%rsp)
@@ -172,6 +170,11 @@ Lnative_call_ret:               /* return address; see callee_pop in runtime.c *
     pushq %rdx
     pushq %rcx
     pushq %r8
+    /* LOCAL FIX: the report's arguments after the results are saved. rdx is one of them (x1), and it was saved as rbp:
+     * every async callee pops its argument area, so a function entered again on this segment got a wrong second word */
+    movq  %rbx, %rdi
+    movq  %r10, %rsi
+    movq  %rbp, %rdx
     callq _hao_bridge_unbalanced
     popq  %r8
     popq  %rcx

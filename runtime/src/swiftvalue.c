@@ -4,6 +4,7 @@
  * allocation/RC and ordinary compiler schemas are the fast path's contracts.
  * The shared policy supplies the narrower representation proofs.
  */
+#include "hao/sysimage.h"
 #include "hao/runtime.h"
 #include "hao/swiftvalue.h"
 #include "hao/swiftschema.h"
@@ -902,7 +903,7 @@ static void node_eval(const builder *b, const void *type, gnode *n)
     if (b->existentials && guest_owned_type(type)) return;
     empty_plan empty;
     bool converts = (b->existentials ? discover_witness_plan(type,&empty) : discover_empty_plan(type,&empty)) &&
-                    empty.consumed == 2;
+                    empty.consumed >= 2;
     converts |= kind == 0x202 && translated_nil_type(type);   /* a spare-bit enum XI that differs (Data?) */
     converts &= !xi_native_owned(type);                        /* nils only native witnesses write */
     if (converts) n->flags |= NODE_CONVERTS;
@@ -1271,7 +1272,9 @@ static bool handle(hao_thread *t, const entry *e)
     bool nil = discover_empty_plan(e->type,&empty);
     if (nil) {
         uint64_t bits; memcpy(&bits,(const char *)source + empty.offset,8);
-        nil = empty.consumed == 1 ? bits == 0 : (bits == 1 || bits == 2);
+        uint64_t own = 0;
+        if (empty.consumed > 2 && !nil_receiver_bits(e->type,&empty,&own)) own = 0;
+        nil = pointer_nil_word(bits,empty.consumed,empty.owned ? HAO_SV_SOURCE_NATIVE : HAO_SV_SOURCE_GUEST,own) == 1;
     }
     if (!destroy) {
         uintptr_t d = (uintptr_t)destination, s = (uintptr_t)source;
@@ -1401,6 +1404,9 @@ void hao_swift_value_end(hao_thread *t, hao_swift_value_scope *scope)
  * inside [lo, hi]; witness_entries counts (pc, slot) pairs. witness_ready
  * is set once the first set is in, optional_metadata with it. */
 static hao_gmap witness_pcs = HAO_GMAP_INIT(2, 1, 8, 16);
+/* LOCAL: a bit for the hash of each address in it, asked first: every call of a Swift library function searched the map */
+static uint64_t wpc_bits[512];
+static inline unsigned wpc_bit(uint64_t pc) { return (unsigned)((pc * 0x9E3779B97F4A7C15ull) >> 49); }
 static bool witness_ready;
 static unsigned witness_entries, witness_dropped;
 uint64_t hao_swift_witness_lo = 1, hao_swift_witness_hi = 0;   /* empty until set up; hi read relaxed after lo */
@@ -1467,7 +1473,11 @@ static void witness_add_locked(uint64_t pc, unsigned slot, uint64_t *lo, uint64_
                     witness_entries,(unsigned long long)pc);
         return;
     }
-    if (fresh) { e[1] = 1ull << slot; hao_gmap_publish1(&witness_pcs,e,pc); }
+    if (fresh) {
+        e[1] = 1ull << slot;
+        hao_gmap_publish1(&witness_pcs,e,pc);
+        __atomic_fetch_or(&wpc_bits[wpc_bit(pc) >> 6],1ull << (wpc_bit(pc) & 63),__ATOMIC_RELEASE);
+    }
     else if (e[1] >> slot & 1) return;
     else __atomic_store_n(&e[1],e[1] | 1ull << slot,__ATOMIC_RELEASE);
     witness_entries++;
@@ -1487,6 +1497,8 @@ static void witness_range_publish(uint64_t lo, uint64_t hi)
     __atomic_store_n(&hao_swift_witness_lo,lo,__ATOMIC_RELEASE);
 }
 
+static const char *const type_makers[8];      /* tolerant value witnesses, below */
+enum { TYPE_MADE = 40 };                                       /* their pseudo-slot */
 static void witness_setup_locked(void);
 static bool payload_witnesses_added;
 static void payload_witnesses_locked(void);
@@ -1591,6 +1603,20 @@ static void witness_setup_locked(void)
         if (native_function(pc)) witness_add_locked(pc,array_ops[k].slot,&lo,&hi);
     }
     if (witness_entries == before) return;
+    for (unsigned k = 0; k < sizeof type_makers / sizeof *type_makers; ++k) {   /* LOCAL ADDITION */
+        uint64_t pc = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT,type_makers[k]);
+        if (native_function(pc)) witness_add_locked(pc,TYPE_MADE,&lo,&hi);
+    }
+    /* LOCAL ADDITION: the tag witnesses of a String and of object references; other types' as the app gets hold of
+     * them (watch_tags). */
+    const void *const tables[] = {vwt(string_type), HAO_DLSYM("$sBoWV"), HAO_DLSYM("$sBOWV")};
+    for (unsigned k = 0; k < sizeof tables / sizeof *tables; ++k)
+        for (unsigned slot = 6; tables[k] && slot <= 7; ++slot) {
+            uint64_t pc = (uint64_t)(uintptr_t)((void *const *)tables[k])[slot];
+            if (native_function(pc)) witness_add_locked(pc,slot,&lo,&hi);
+        }
+    uint64_t none_lo = 0, none_hi = UINT64_MAX;               /* known by its address, not by the range (runtime.c) */
+    witness_add_locked((uint64_t)(uintptr_t)hao_swift_tolerant_tag,6,&none_lo,&none_hi);
     __atomic_store_n(&optional_metadata,opt,__ATOMIC_RELEASE);
     __atomic_store_n(&witness_ready,true,__ATOMIC_RELEASE);
     witness_range_publish(lo,hi);
@@ -2066,7 +2092,7 @@ void hao_swift_storage_element(const void *element, bool box, uint64_t lr)
  * one that would need it). An element the walk cannot certify is refused in
  * storage guest code made (registered below, by object address); in other
  * storage it is destroyed as found, being native-made for all hao knows.
- * Not covered: copies and assignments of elements (the runtime's array
+ * Not covered here (tolerant value witnesses, below): copies and assignments of elements (the runtime's array
  * operations and witness calls inside native code), Dictionary and Set
  * storage, storage of element types guest code never made storage of. */
 typedef void SWIFT heap_destroy_fn(void *__attribute__((swift_context)));
@@ -2627,13 +2653,359 @@ static bool witness_array(hao_thread *t, uint64_t pc, unsigned slot, const void 
     return true;
 }
 
+/* LOCAL ADDITION: a guest generic struct's own witnesses hand its field the number of ALL its empty values, not 1
+ * (struct Wrapper<S> { var value: S.Value } with S.Value = String?): the field's getEnumTagSinglePayload and
+ * storeEnumTagSinglePayload then stand for any inhabitant, not just an Optional's nil. Native code left such a value in
+ * the x86_64 encoding, which the app's inlined code took for an object, and read guest code's as another one: a browser
+ * crashed on "2", then never saw the end of a queue (tests/decode_optional.swift, tests/missing_values.swift).
+ * field_word: where TYPE's inhabitants are a pointer word that its native witnesses encode, that word's offset and how
+ * many inhabitants TYPE's own Optionals use up; 1, or 0 not such a type, 2 nothing to do: guest code encodes it, or
+ * only native code ever does (empty_plan owned). */
+/* The word at OFFSET that TYPE's own storeEnumTagSinglePayload writes for inhabitant INDEX, OWN of them being used up by
+ * TYPE itself. Asked of that function alone: Optional's functions would come back here (hao_swift_tolerant_tag). */
+static bool stored_word(const void *type, uint64_t offset, unsigned own, unsigned index, uint64_t *word)
+{
+    typedef void SWIFT store_fn(void *, unsigned, unsigned, const void *);
+    const witnesses *v = vwt(type);
+    unsigned which = index - own + 1;
+    size_t alignment = (v->flags & 255) + 1;
+    void *scratch = NULL;
+    if (which > v->extra || !v->fn[7] || v->stride < v->size || v->stride > 8192 || offset + 8 > v->size ||
+        posix_memalign(&scratch,alignment < sizeof(void *) ? sizeof(void *) : alignment,(size_t)v->stride)) return false;
+    memset(scratch,0,(size_t)v->stride);
+    ((store_fn *)v->fn[7])(scratch,which,which,type);
+    memcpy(word,(const char *)scratch + offset,8);
+    free(scratch);                                            /* an empty case owns nothing */
+    return true;
+}
+static hao_gmap field_words = HAO_GMAP_INIT(4, 2, 6, 14);         /* (metadata, epoch) -> answer, offset << 8 | used */
+static int field_word(const void *type, uint64_t *offset, unsigned *own)
+{
+    uint64_t key[2] = {(uint64_t)(uintptr_t)type, walk_facts_epoch()};
+    const uint64_t *e = hao_gmap_get(&field_words,key);
+    if (e) { *offset = e[3] >> 8; *own = (unsigned)(e[3] & 255); return (int)e[2]; }
+    optional_accessor *opt = __atomic_load_n(&optional_metadata,__ATOMIC_ACQUIRE);
+    if (!opt) return 0;
+    hao_crit_enter();
+    int answer = 0;
+    empty_plan first = {0};
+    const void *o = vwt(type)->extra ? opt(0,type).metadata : NULL;
+    if (o && discover_witness_plan(o,&first) && first.consumed) {
+        unsigned index = first.consumed == 1 ? 1 : first.consumed - 1;   /* 0 is 0 in both encodings: the next one tells */
+        uint64_t bits;
+        if (stored_word(type,first.offset,first.consumed - 1,index,&bits))
+            answer = first.owned || bits == index ? 2 : bits == 2 * index ? 1 : 0;
+    }
+    pthread_mutex_lock(&lock);
+    bool fresh;
+    uint64_t *slot = key[1] == walk_facts_epoch() ? hao_gmap_claim(&field_words,key,&fresh) : NULL;
+    uint64_t packed = first.offset << 8 | (first.consumed ? first.consumed - 1 : 0);
+    if (slot && fresh) { slot[2] = (uint64_t)answer; slot[3] = packed; hao_gmap_publish(&field_words,slot,key); }
+    pthread_mutex_unlock(&lock);
+    hao_crit_leave();
+    *offset = packed >> 8; *own = (unsigned)(packed & 255);
+    return answer;
+}
+/* The guest's call of TYPE's native getEnumTagSinglePayload (6) or storeEnumTagSinglePayload (7) at PC with EMPTIES
+ * empty values, more than one: true when done here. */
+static bool field_tag(hao_thread *t, uint64_t pc, unsigned slot, const void *type, uint64_t offset, unsigned own)
+{
+    hao_cpu *c = &t->cpu;
+    typedef unsigned SWIFT get_fn(const void *, unsigned, const void *);
+    typedef void SWIFT store_fn(void *, unsigned, unsigned, const void *);
+    char *value = (char *)(uintptr_t)c->x[0];
+    uint64_t word;
+    if (slot == 6) {
+        memcpy(&word,value + offset,8);
+        if (!word || word >= 2048) return false;   /* 0 and a present value are read alike */
+        size_t size = (size_t)vwt(type)->size;
+        _Alignas(16) char local[512];
+        char *copy = size <= sizeof local ? local : malloc(size);
+        if (!copy) return false;
+        memcpy(copy,value,size);
+        word *= 2;   /* inhabitant k, as guest code wrote it, in the native encoding */
+        memcpy(copy + offset,&word,8);
+        c->x[0] = ((get_fn *)(uintptr_t)pc)(copy,(unsigned)c->x[1],type);
+        if (copy != local) free(copy);
+    } else {
+        unsigned which = (unsigned)c->x[1];
+        if (!which) return false;
+        ((store_fn *)(uintptr_t)pc)(value,which,(unsigned)c->x[2],type);
+        uint64_t arm = own + which - 1ull;
+        memcpy(&word,value + offset,8);
+        if (arm && word == 2 * arm) {
+            guest_bits_note(t,value,value + offset,word,arm);
+            memcpy(value + offset,&arm,8);
+        }
+    }
+    t->native_calls++;
+    c->pc = c->x[30];
+    return true;
+}
+
+/* ------------------------------------------- LOCAL ADDITION: tolerant value witnesses
+ *
+ * "Nothing" of an Optional inside an Optional is the word 1 where the app's code wrote it and 2 where macOS's did. Lists
+ * and boxes hold what the app wrote, also those macOS made for it (Array(repeating:count:), _allocateUninitialized,
+ * reserveCapacity, append), and macOS copies and destroys their elements through the element type's value witnesses:
+ * taking 1 for an object, it crashed in swift_retain or swift_release (an app's network code: a ring of
+ * (frame, promise?)? slots, all empty; [Ref??] before that). The hooks above see only storage the app itself allocated,
+ * and no copies. So an Optional whose nil is an odd word on arm64 gets a witness table of its own here, as soon as the
+ * app gets hold of its metadata, or of metadata that holds it as an element or generic argument. Its first six
+ * witnesses know the arm64 nil too: it owns nothing, so a copy or take of it is its bytes and its destruction nothing.
+ * Everything else goes to the original witnesses. No value changes its encoding. An even arm64 nil (2, 4) is another
+ * nil for the x86_64 witnesses, which own nothing either, and needs no care. Reading a tag stays as it was.
+ *
+ * The app often gets metadata while the runtime is still completing another type on this very thread. Asking for the
+ * fields of a type then waits for that one for ever ("recursively lock an os_unfair_lock", one app after four minutes).
+ * So the table is installed by what the type's own table says: a pointer has 0x7fffffff extra inhabitants and each
+ * Optional around it uses up one. Where the word lies is found at the first value, when all its types are complete. */
+typedef struct {
+    uint64_t offset, arm;            /* the nil's word and its arm64 value, once STATE says so */
+    uint32_t state;                  /* 0 not looked yet, 1 known, 2 not such a type after all */
+    const witnesses *original;       /* (of a payload's table, own_tag: only OFFSET and STATE are used) */
+    uint64_t table[14];              /* 8 functions, size, stride, flags and extra, an enum's 3 functions */
+} tolerant;
+typedef void *SWIFT tolerant3_fn(void *, void *, const void *);
+typedef void SWIFT tolerant2_fn(void *, const void *);
+static const tolerant *tolerant_of(const void *type)
+{
+    return (const tolerant *)(const void *)((const char *)vwt(type) - offsetof(tolerant,table));
+}
+static uint32_t tolerant_look(tolerant *o, const void *type)
+{
+    empty_plan plan = {0};
+    uint64_t bits;
+    hao_crit_enter();
+    bool known = discover_witness_plan(type,&plan) && !plan.owned && plan.consumed >= 2 && (plan.consumed - 1) % 2 &&
+                 nil_receiver_bits(type,&plan,&bits) && bits != plan.consumed - 1u;   /* else guest witnesses write it */
+    hao_crit_leave();
+    __atomic_store_n(&o->offset,plan.offset,__ATOMIC_RELAXED);
+    __atomic_store_n(&o->arm,plan.consumed - 1u,__ATOMIC_RELAXED);
+    __atomic_store_n(&o->state,known ? 1 : 2,__ATOMIC_RELEASE);
+    if (known && hao_opt.bridge_check) {
+        type_name n = name_of(type);
+        fprintf(HAO_DIAG,"hao: Swift Optional accepts both nils: metadata=%p word %llu at %llu type=%.*s\n",type,
+                (unsigned long long)o->arm,(unsigned long long)o->offset,(int)n.length,n.text);
+    }
+    return known ? 1 : 2;
+}
+static bool tolerant_nil(const tolerant *o, const void *value, const void *type)
+{
+    uint32_t state = __atomic_load_n(&o->state,__ATOMIC_ACQUIRE);
+    if (!state) state = tolerant_look((tolerant *)(uintptr_t)o,type);
+    if (state != 1) return false;
+    uint64_t word;
+    memcpy(&word,(const char *)value + o->offset,8);
+    return word == o->arm;
+}
+static void *tolerant_bytes(const tolerant *o, void *dest, const void *src) { return memmove(dest,src,(size_t)o->original->size); }
+static void *SWIFT tolerant_buffer(void *dest, void *src, const void *type)
+{
+    const tolerant *o = tolerant_of(type);
+    if (!(o->original->flags & 0x00020000) && tolerant_nil(o,src,type)) return tolerant_bytes(o,dest,src);   /* held inline */
+    return ((tolerant3_fn *)o->original->fn[0])(dest,src,type);
+}
+static void SWIFT tolerant_destroy(void *value, const void *type)
+{
+    const tolerant *o = tolerant_of(type);
+    if (!tolerant_nil(o,value,type)) ((tolerant2_fn *)o->original->fn[1])(value,type);
+}
+static void *SWIFT tolerant_init_copy(void *dest, void *src, const void *type)
+{
+    const tolerant *o = tolerant_of(type);
+    return tolerant_nil(o,src,type) ? tolerant_bytes(o,dest,src) : ((tolerant3_fn *)o->original->fn[2])(dest,src,type);
+}
+static void *SWIFT tolerant_init_take(void *dest, void *src, const void *type)
+{
+    const tolerant *o = tolerant_of(type);
+    return tolerant_nil(o,src,type) ? tolerant_bytes(o,dest,src) : ((tolerant3_fn *)o->original->fn[4])(dest,src,type);
+}
+static void *tolerant_assign(void *dest, void *src, const void *type, unsigned slot)
+{
+    const tolerant *o = tolerant_of(type);
+    if (tolerant_nil(o,dest,type)) slot--;                         /* nothing to release: an initialization */
+    if (!tolerant_nil(o,src,type)) return ((tolerant3_fn *)o->original->fn[slot])(dest,src,type);
+    if (dest != src && !tolerant_nil(o,dest,type)) ((tolerant2_fn *)o->original->fn[1])(dest,type);
+    return tolerant_bytes(o,dest,src);
+}
+static void *SWIFT tolerant_assign_copy(void *dest, void *src, const void *type) { return tolerant_assign(dest,src,type,3); }
+static void *SWIFT tolerant_assign_take(void *dest, void *src, const void *type) { return tolerant_assign(dest,src,type,5); }
+
+/* Whether an Optional is nil, macOS asks the type inside it: Optional's own == does, and so do its generic functions.
+ * For String?? that is the native table of String?, which took the app's 1 for a string: a CurrentValueSubject<String??>
+ * with removeDuplicates crashed (tests/optionals_through.swift). An odd small word is always the app's: inhabitants are even
+ * words natively. An even one is read as native; the app's own calls are turned before (field_tag). */
+unsigned SWIFT hao_swift_tolerant_tag(const void *value, unsigned empties, const void *type)
+{
+    typedef unsigned SWIFT get_fn(const void *, unsigned, const void *);
+    tolerant *o = (tolerant *)(uintptr_t)tolerant_of(type);
+    get_fn *get = (get_fn *)o->original->fn[6];
+    uint32_t state = __atomic_load_n(&o->state,__ATOMIC_ACQUIRE);
+    if (!state) {
+        uint64_t offset = 0;
+        unsigned own = 0;
+        state = field_word(type,&offset,&own) == 1 ? 1 : 2;
+        __atomic_store_n(&o->offset,offset,__ATOMIC_RELAXED);
+        __atomic_store_n(&o->state,state,__ATOMIC_RELEASE);
+    }
+    uint64_t word = 0;
+    if (state == 1) memcpy(&word,(const char *)value + o->offset,8);
+    if (word >= 2048 || !(word & 1)) return get(value,empties,type);
+    size_t size = (size_t)o->original->size;
+    _Alignas(16) char local[512];
+    char *copy = size <= sizeof local ? local : malloc(size);
+    if (!copy) return get(value,empties,type);
+    memcpy(copy,value,size);
+    word *= 2;
+    memcpy(copy + o->offset,&word,8);
+    unsigned tag = get(copy,empties,type);
+    if (copy != local) free(copy);
+    return tag;
+}
+
+/* macOS's library holds a few such types ready made (String?, String??) in memory it locks after loading: unlocked for the
+ * store, in this process only (a private copy of the page), and locked again. */
+static bool locked_cas(uint64_t *slot, uint64_t was, uint64_t now)
+{
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    vm_address_t page = (vm_address_t)(uintptr_t)slot & ~(vm_address_t)(vm_page_size - 1);
+    hao_crit_enter();
+    pthread_mutex_lock(&one);
+    bool done = false;
+    if (vm_protect(mach_task_self(),page,vm_page_size,false,VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
+        done = __atomic_compare_exchange_n(slot,&was,now,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+        vm_protect(mach_task_self(),page,vm_page_size,false,VM_PROT_READ);
+    }
+    pthread_mutex_unlock(&one);
+    hao_crit_leave();
+    return done;
+}
+
+/* Gives TYPE a witness table of its own: with OWN_TAG only its getEnumTagSinglePayload differs, else its first six. */
+static void tolerate_optional(const void *type, bool own_tag)
+{
+    uint32_t used = 0x7fffffffu - vwt(type)->extra;           /* inhabitants used up, this Optional's included */
+    if ((vwt(type)->flags & 0x00400000) || !(vwt(type)->flags & 0x10000)) return;   /* not laid out; plain data */
+    if (used < 1 || used > HAO_SV_XI_LEVELS || used % 2 != own_tag) return;   /* its arm64 nil is used - 1 */
+    if (own_tag && vwt(type)->fn[6] == (void *)hao_swift_tolerant_tag) return;
+    if (!own_tag && *(const uintptr_t *)((const void *const *)type)[2] == 0x202)
+        tolerate_optional(((const void *const *)type)[2],true);
+    uint64_t *slot = &((uint64_t *)(uintptr_t)type)[-1];
+    bool sealed = hao_image_sealed_at((uint64_t)(uintptr_t)slot,8);
+    bool locked = !sealed && !storage_writable(slot);
+    tolerant *o = malloc(sizeof *o);                          /* never freed, as metadata is */
+    if (!o) return;
+    o->offset = o->arm = 0; o->state = 0; o->original = vwt(type);
+    memcpy(o->table,o->original,sizeof o->table);
+    void *const own[6] = {(void *)tolerant_buffer,(void *)tolerant_destroy,(void *)tolerant_init_copy,
+                          (void *)tolerant_assign_copy,(void *)tolerant_init_take,(void *)tolerant_assign_take};
+    if (own_tag) o->table[6] = (uint64_t)(uintptr_t)hao_swift_tolerant_tag;
+    else for (unsigned k = 0; k < 6; ++k) o->table[k] = (uint64_t)(uintptr_t)own[k];
+    uint64_t was = (uint64_t)(uintptr_t)o->original, now = (uint64_t)(uintptr_t)o->table;
+    if (sealed ? !hao_image_sealed_cas((uint64_t)(uintptr_t)slot,was,now) : locked ? !locked_cas(slot,was,now) :
+                 !__atomic_compare_exchange_n(slot,&was,now,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) { free(o); return; }
+}
+/* The generic arguments of nominal TYPE that are types: *FIRST, their number returned; 0 also where unsure. */
+static unsigned type_arguments(const void *type, const void *const **first)
+{
+    const uint64_t *m = type;
+    bool class = m[0] > 0x7ff;
+    if (class && !(m[4] & 3)) return 0;                       /* an Objective-C class */
+    const char *desc = (const char *)(uintptr_t)m[class ? 8 : 1];
+    if (!desc) return 0;
+    uint32_t flags; memcpy(&flags,desc,4);
+    unsigned kind = flags & 31, at = kind == 16 ? 44 : 28;     /* class, else struct or enum */
+    if (!(flags & 0x80) || kind < 16 || kind > 18 || (kind == 16) != class) return 0;
+    uint64_t word = 2;
+    if (class) {
+        if (flags >> 29 & 1) return 0;                        /* a resilient superclass: found at run time only */
+        uint32_t positive, immediate;
+        memcpy(&positive,desc + 28,4); memcpy(&immediate,desc + 32,4);
+        if (positive <= immediate) return 0;
+        word = positive - immediate;
+    }
+    uint16_t params; memcpy(&params,desc + at + 8,2);
+    unsigned n = 0;
+    for (unsigned k = 0; k < params && k < 16; ++k) {
+        unsigned char p = (unsigned char)desc[at + 16 + k];
+        if (p & 0x3f) return 0;                               /* a pack or a value */
+        n += p >> 7;                                          /* a key argument */
+    }
+    *first = (const void *const *)(const void *)(m + word);
+    return n;
+}
+/* An app's generic type asks its field's own table which inhabitant a value is (Position<ID>, of ID = String): calls of
+ * those functions are watched for each native type the app gets hold of whose inhabitants may be a pointer word's. */
+static void watch_tags(const void *type)
+{
+    const witnesses *v = vwt(type);
+    if (!v || (v->flags & 0x00400000) || v->extra > 0x7fffffffu || 0x7fffffffu - v->extra > HAO_SV_XI_LEVELS) return;
+    uint64_t pc[2] = {(uint64_t)(uintptr_t)v->fn[6],(uint64_t)(uintptr_t)v->fn[7]};
+    if (pc[0] == (uint64_t)(uintptr_t)hao_swift_tolerant_tag || (witness_has(pc[0],6) && witness_has(pc[1],7)) ||
+        !native_function(pc[0]) || !native_function(pc[1])) return;
+    pthread_mutex_lock(&witness_setup_lock);
+    uint64_t lo, hi;
+    witness_range_now(&lo,&hi);
+    witness_add_locked(pc[0],6,&lo,&hi);
+    witness_add_locked(pc[1],7,&lo,&hi);
+    witness_range_publish(lo,hi);
+    pthread_mutex_unlock(&witness_setup_lock);
+}
+static hao_gmap tolerant_seen = HAO_GMAP_INIT(2, 1, 10, 22);   /* metadata looked at */
+static void tolerate(const void *type, unsigned depth)
+{
+    if (!type || depth > 12 || hao_gmap_get1(&tolerant_seen,(uint64_t)(uintptr_t)type)) return;
+    const uint64_t *m = type;
+    const void *const *args = NULL;
+    unsigned n = 0;
+    bool fresh;
+    if ((m[0] == 0x200 || m[0] == 0x201 || m[0] == 0x202 || m[0] == 0x301) && (!vwt(type) || (vwt(type)->flags & 0x00400000)))
+        return;                                               /* not laid out yet: looked at the next time */
+    pthread_mutex_lock(&lock);                                /* before the elements: a type may hold itself */
+    uint64_t *slot = hao_gmap_claim1(&tolerant_seen,(uint64_t)(uintptr_t)type,&fresh);
+    if (slot && fresh) { slot[1] = 1; hao_gmap_publish1(&tolerant_seen,slot,(uint64_t)(uintptr_t)type); }
+    pthread_mutex_unlock(&lock);
+    if (!slot || !fresh) return;
+    watch_tags(type);
+    if (m[0] == 0x301) {                                      /* a tuple: {kind, count, labels, {type, offset}...} */
+        for (uint64_t k = 0; k < m[1] && k < 64; ++k) tolerate((const void *)(uintptr_t)m[3 + 2 * k],depth + 1);
+        return;
+    }
+    if (m[0] == 0x200 || m[0] == 0x201 || m[0] == 0x202 || m[0] > 0x7ff) n = type_arguments(type,&args);
+    for (unsigned k = 0; k < n; ++k) tolerate(args[k],depth + 1);
+    if (m[0] == 0x202) tolerate_optional(type,false);
+}
+/* The guest's call of a runtime function at PC that answers with metadata: the call, then the look at its answer. */
+static const char *const type_makers[8] = {
+    "$sSqMa", "swift_getGenericMetadata", "swift_checkMetadataState", "swift_getTypeByMangledNameInContext2",
+    "swift_getTypeByMangledNameInContextInMetadataState2", "swift_getTupleTypeMetadata", "swift_getTupleTypeMetadata2",
+    "swift_getTupleTypeMetadata3",
+};
+static bool witness_type_made(hao_thread *t, uint64_t pc)
+{
+    hao_cpu *c = &t->cpu;
+    uint64_t back = c->x[30];
+    t->native_calls++;
+    hao_native_invoke(pc,c,16);
+    c->pc = back;
+    const void *type = (const void *)(uintptr_t)c->x[0];
+    if (!type || hao_gmap_get1(&tolerant_seen,(uint64_t)(uintptr_t)type)) return true;
+    hao_crit_enter();
+    tolerate(type,0);
+    hao_crit_leave();
+    return true;
+}
+
 bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
 {
+    if (!(__atomic_load_n(&wpc_bits[wpc_bit(pc) >> 6],__ATOMIC_ACQUIRE) >> (wpc_bit(pc) & 63) & 1)) return false;
     hao_cpu *c = &t->cpu;
     const uint64_t *e = hao_gmap_get1(&witness_pcs,pc);
     if (!e) return false;
     for (uint64_t slots = __atomic_load_n(&e[1],__ATOMIC_ACQUIRE); slots; slots &= slots - 1) {
         unsigned slot = (unsigned)__builtin_ctzll(slots);
+        if (slot >= TYPE_MADE) return witness_type_made(t,pc);
         const void *type = (const void *)(uintptr_t)c->x[witness_metadata_reg(slot)];
         if (slot >= ARRAY_DESTROY) return type && witness_array(t,pc,slot,type);
         if (!type || (uint64_t)(uintptr_t)((void *const *)vwt(type))[slot] != pc) continue;
@@ -2649,7 +3021,16 @@ bool hao_swift_witness_native(hao_thread *t, uint64_t pc)
         const void *walked = type;
         if (slot == 6 || slot == 7) {
             optional_accessor *opt = __atomic_load_n(&optional_metadata,__ATOMIC_ACQUIRE);
-            if (c->x[slot == 6 ? 1 : 2] != 1) return false;
+            unsigned empties = (unsigned)c->x[slot == 6 ? 1 : 2];
+            if (empties != 1) {   /* LOCAL ADDITION: another inhabitant than the nil (field_word); upstream: left alone */
+                uint64_t offset;
+                unsigned own;
+                if (!empties || empties > vwt(type)->extra) return false;
+                int answer = field_word(type,&offset,&own);
+                if (answer) return answer == 1 && field_tag(t,pc,slot,type,offset,own);
+                /* another kind of word (Data's spare bits): the first inhabitant is the Optional's nil */
+                if (slot == 7 && (unsigned)c->x[1] > 1) return false;
+            }
             walked = opt ? opt(0,type).metadata : NULL;
             if (!walked) { decline(type,"Optional metadata unavailable",NULL,NULL,type,c->x[30],pc); return false; }
         }

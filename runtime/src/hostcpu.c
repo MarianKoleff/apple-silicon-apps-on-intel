@@ -38,6 +38,7 @@
  */
 #include "hao/runtime.h"
 #include "hao/bridge.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
 #include <pwd.h>
@@ -65,6 +66,39 @@ static const struct { const char *name; int32_t ival; const char *sval; bool hw;
     {"hw.optional.arm64", 1, NULL, true},
     {"hw.optional.floatingpoint", 1, NULL, true},
     {"hw.optional.neon", 1, NULL, true},
+    /* LOCAL ADDITION: the instruction sets the translator runs with the right results (tests/features.c checks each of
+     * these), as an M1 names them. Software asks before it uses them, or refuses to start (OpenCV: DotProd). A name not
+     * here is answered as this Mac does, which means "no": do not add one without its test. */
+    {"hw.optional.arm.FEAT_DotProd", 1, NULL, true},
+    {"hw.optional.arm.FEAT_FP16", 1, NULL, true},
+    {"hw.optional.arm.FEAT_FHM", 1, NULL, true},
+    {"hw.optional.arm.FEAT_SHA3", 1, NULL, true},
+    {"hw.optional.arm.FEAT_RDM", 1, NULL, true},
+    {"hw.optional.arm.FEAT_LSE", 1, NULL, true},
+    {"hw.optional.arm.FEAT_SHA1", 1, NULL, true},
+    {"hw.optional.arm.FEAT_SHA256", 1, NULL, true},
+    {"hw.optional.arm.FEAT_SHA512", 1, NULL, true},
+    {"hw.optional.arm.FEAT_AES", 1, NULL, true},
+    {"hw.optional.arm.FEAT_PMULL", 1, NULL, true},
+    {"hw.optional.arm.FEAT_CRC32", 1, NULL, true},
+    {"hw.optional.arm.FEAT_FRINTTS", 1, NULL, true},
+    {"hw.optional.arm.FEAT_LRCPC", 1, NULL, true},
+    {"hw.optional.arm.FEAT_LRCPC2", 1, NULL, true},
+    {"hw.optional.arm.FEAT_FCMA", 1, NULL, true},
+    {"hw.optional.arm.FEAT_JSCVT", 1, NULL, true},
+    {"hw.optional.arm.FEAT_FlagM", 1, NULL, true},
+    {"hw.optional.arm.FEAT_FlagM2", 1, NULL, true},
+    {"hw.optional.arm.FEAT_DPB", 1, NULL, true},
+    {"hw.optional.arm.FEAT_DPB2", 1, NULL, true},
+    {"hw.optional.arm.FEAT_SB", 1, NULL, true},
+    {"hw.optional.AdvSIMD", 1, NULL, true},
+    {"hw.optional.armv8_crc32", 1, NULL, true},
+    {"hw.optional.armv8_1_atomics", 1, NULL, true},
+    {"hw.optional.armv8_2_fhm", 1, NULL, true},
+    {"hw.optional.armv8_2_sha512", 1, NULL, true},
+    {"hw.optional.armv8_2_sha3", 1, NULL, true},
+    {"hw.optional.armv8_3_compnum", 1, NULL, true},
+    {"hw.optional.neon_fp16", 1, NULL, true},
     {"sysctl.proc_cputype", HAO_CPU_TYPE, NULL, false},
     {"sysctl.proc_translated", 0, NULL, false},
 };
@@ -85,6 +119,7 @@ static void mibs_init(void)
 /* The program is listed in native-cpu: hardware queries get the real machine (set once at startup) */
 static bool native_cpu;   /* listed "real" (or with no keyword): the machine's own answers */
 static bool arm_listed;   /* listed "arm64e": the arm64e host, whatever the entry route */
+static bool converted;    /* LOCAL ADDITION: a converted app's program, or a tool one starts (converted_program) */
 
 /* The arm64e host description is for a universal program deliberately run as ARM (a selected ARM app:
  * hao_app_domain_root, set on both entry routes), whose own code chooses an architecture from the host.
@@ -97,7 +132,23 @@ static bool real_cpu(void)
 {
     if (native_cpu) return true;
     if (arm_listed) return false;
-    return !hao_app_domain_root[0] && !hao_opt.arm_app_host;
+    return !hao_app_domain_root[0] && !converted && !hao_opt.arm_app_host;
+}
+
+bool hao_hostcpu_real(void) { return real_cpu(); }   /* LOCAL ADDITION: pagesize.c */
+
+/* LOCAL ADDITION: converted apps and the prepared copies of tools they start carry this library in a folder named
+ * HaoRuntime beside the program. They are ARM apps the user chose, like the launcher's, but start by themselves, so
+ * hao_app_domain_root is empty. Told x86_64, an ARM Python's installer fetched Intel packages that it could not load
+ * (numpy and the like). macOS's own programs do not have that folder. */
+static bool converted_program(void)
+{
+    Dl_info di;
+    static const char folder[] = "/HaoRuntime";
+    if (!dladdr((const void *)(uintptr_t)&converted_program, &di) || !di.dli_fname) return false;
+    const char *slash = strrchr(di.dli_fname, '/');
+    size_t n = sizeof folder - 1;
+    return slash && (size_t)(slash - di.dli_fname) >= n && !memcmp(slash - n, folder, n);
 }
 
 /* native-cpu: one signing identifier per line, optionally followed by a Team ID that must also
@@ -150,6 +201,7 @@ static int listed_in(const char *path, uid_t owner, const char *ident, const cha
 
 void hao_hostcpu_choose(const hao_codesig *s)
 {
+    converted = converted_program();
     if (!s || !s->cd || !s->ident) return;
     char p[1200];
     int got;
@@ -225,6 +277,7 @@ static void trap_hostcpu(hao_thread *t, uint64_t which)
         long k = by_name(name);
         int r = k >= 0 ? answer(k, PTR(x[1]), PTR(x[2]), PTR(x[3]))
                        : sysctlbyname(name, PTR(x[1]), PTR(x[2]), PTR(x[3]), (size_t)x[4]);
+        if (k < 0 && r == 0) hao_page_sysctl(name, NULL, 0, PTR(x[1]), PTR(x[2]));   /* LOCAL ADDITION */
         x[0] = (uint64_t)(int64_t)r;
         return;
     }
@@ -234,6 +287,7 @@ static void trap_hostcpu(hao_thread *t, uint64_t which)
         long k = by_mib(mib, len);
         int r = k >= 0 ? answer(k, PTR(x[2]), PTR(x[3]), PTR(x[4]))
                        : sysctl(mib, len, PTR(x[2]), PTR(x[3]), PTR(x[4]), (size_t)x[5]);
+        if (k < 0 && r == 0) hao_page_sysctl(NULL, mib, len, PTR(x[2]), PTR(x[3]));   /* LOCAL ADDITION */
         x[0] = (uint64_t)(int64_t)r;
         return;
     }

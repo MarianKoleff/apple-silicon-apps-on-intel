@@ -21,6 +21,7 @@
 #include "hao/gmap.h"
 #include "hao/gen_stamp.h"
 #include "hao/native_callback.h"
+#include <mach-o/getsect.h>
 #include <sys/sysctl.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -178,7 +179,9 @@ static const hao_plan *tab_put(uint64_t a, const hao_plan *p)
     s->plan = p;
     __atomic_store_n(&s->key, a, __ATOMIC_RELEASE);
     t->used++;
-    hao_ncache_invalidate();
+    /* LOCAL FIX: no hao_ncache_invalidate. An address without a plan is never remembered (hao_bridge_plan_settled), so nobody can
+     * hold an older answer about this one; and a starting app meets thousands of new functions, each of which made every thread
+     * forget all the others it calls. */
     return p;
 }
 
@@ -408,7 +411,7 @@ static bool trie_visit(const trie_t *t, const uint8_t *node, char name[4096],
 
 /* Whether trie t has a terminal for name (any export kind). -1: the trie
  * ended or looped before an answer. */
-static int trie_has(const trie_t *t, const char *name)
+static int trie_find(const trie_t *t, const char *name, const uint8_t **at, const uint8_t **end)
 {
     const uint8_t *node = t->start;
     for (unsigned steps = 0; steps < 4096 && node < t->end; steps++) {
@@ -416,7 +419,10 @@ static int trie_has(const trie_t *t, const char *name)
         const uint8_t *q = node;
         uint64_t term = trie_uleb(&q, t->end, &ok);
         if (!ok || term > (uint64_t)(t->end - q)) return -1;
-        if (!*name) return term != 0;
+        if (!*name) {
+            if (term && at) { *at = q; *end = q + term; }
+            return term != 0;
+        }
         const uint8_t *c = q + term;
         if (c >= t->end) return -1;
         unsigned n = *c++;
@@ -435,6 +441,8 @@ static int trie_has(const trie_t *t, const char *name)
     }
     return -1;
 }
+
+static int trie_has(const trie_t *t, const char *name) { return trie_find(t, name, NULL, NULL); }
 
 /* Whether any image dyld has loaded exports name (_name in the trie), in
  * any mode and visibility, re-exports and resolvers included. An image
@@ -459,6 +467,58 @@ bool hao_native_exported(const char *name)
         if (trie_has(&t, mangled) != 0) return true;
     }
     return false;
+}
+
+/* LOCAL ADDITION: whether a loaded image outside the shared cache interposes the function at a (dlsym gives the
+ * replacement then). */
+static bool native_interposed(uint64_t a)
+{
+    uint32_t n = _dyld_image_count();
+    for (uint32_t k = 0; k < n; k++) {
+        const struct mach_header *h = _dyld_get_image_header(k);
+        if (!h || h->magic != MH_MAGIC_64 || (h->flags & MH_DYLIB_IN_CACHE)) continue;
+        static const char *const seg[] = {"__DATA", "__DATA_CONST"};
+        for (int s = 0; s < 2; s++) {
+            unsigned long size = 0;
+            const uint64_t *t = (const uint64_t *)(const void *)getsectiondata((const struct mach_header_64 *)h, seg[s], "__interpose", &size);
+            for (unsigned long i = 0; t && (i + 2) * 8 <= size; i += 2) if (t[i + 1] == a) return true;
+        }
+    }
+    return false;
+}
+
+/* LOCAL ADDITION: what dlsym(RTLD_DEFAULT, name) gives for a plain export of a system library, by reading the
+ * export tables only: no allocation, for a caller that may be inside the guest's own allocator. NULL: ask dlsym. */
+void *hao_native_address(const char *name)
+{
+    char mangled[512];
+    size_t len = strlen(name);
+    if (len + 2 > sizeof mangled) return NULL;
+    mangled[0] = '_';
+    memcpy(mangled + 1, name, len + 1);
+    uint32_t n = _dyld_image_count();
+    for (uint32_t k = 0; k < n; k++) {
+        const struct mach_header *h = _dyld_get_image_header(k);
+        trie_t t;
+        if (!h || h->magic != MH_MAGIC_64) continue;
+        if (!trie_of((const struct mach_header_64 *)h, &t)) {
+            if (!export_info_present((const struct mach_header_64 *)h)) continue;
+            return NULL;
+        }
+        const uint8_t *q = NULL, *e = NULL;
+        int r = trie_find(&t, mangled, &q, &e);
+        if (!r) continue;
+        if (r < 0 || !(h->flags & MH_DYLIB_IN_CACHE)) return NULL;
+        uint64_t off = 0;
+        int kind = trie_info(q, e, &off);
+        const uint8_t *fq = q;
+        bool fok = true;
+        if (kind == EX_INDIRECT && (trie_uleb(&fq, e, &fok) & EXPORT_SYMBOL_FLAGS_REEXPORT)) continue;   /* the image it names is loaded too */
+        if (kind != EX_ADDR) return NULL;
+        uint64_t a = (uint64_t)(uintptr_t)h + off;
+        return native_interposed(a) ? NULL : (void *)(uintptr_t)a;
+    }
+    return NULL;
 }
 
 bool hao_bridge_native_exports(const void *address, hao_native_export_visitor visit, void *context)
@@ -713,8 +773,7 @@ static const hao_if_rec *unit_rec_at(const native_lib *l, uint64_t off, const ch
  * (src/process_identity.c: execve, posix_spawn, getsectiondata, ...): guest
  * imports bind to the interposer, which has the original's type. */
 static const void *(*identity_original)(const void *);
-extern const struct mach_header *dyld_image_header_containing_address(const void *addr);   /* libdyld */
-extern const char *dyld_image_path_containing_address(const void *addr);
+#include "hao/sysimage.h"
 static uint64_t typed_at(uint64_t native)
 {
     return identity_original ? (uint64_t)(uintptr_t)identity_original((const void *)(uintptr_t)native) : native;
@@ -799,8 +858,8 @@ const hao_swift_reverse *hao_bridge_swift_requirement(uint64_t requirement,
     if (hao_opt.no_ifunits || hao_opt.no_thunks) return NULL;
     hao_bridge_init();
     const void *address = (const void *)(uintptr_t)requirement;
-    const struct mach_header *header = dyld_image_header_containing_address(address);
-    const char *path = dyld_image_path_containing_address(address);
+    const struct mach_header *header = hao_image_header_at(address);
+    const char *path = hao_image_path_at(address);
     if (!header || !path) return NULL;
     const hao_if_view *v = unit_for((uint64_t)(uintptr_t)header, path);
     if (!v) return NULL;
@@ -826,7 +885,7 @@ const hao_swift_reverse *hao_bridge_swift_requirement(uint64_t requirement,
         descriptor[n - 2] = 'q';
         if (dlsym(handle, descriptor) != address) continue;
         void *function = dlsym(handle, symbol + 1);
-        if (!function || dyld_image_header_containing_address(function) != header) continue;
+        if (!function || hao_image_header_at(function) != header) continue;
         const char *pair = v->str + r->thunk;
         /* Two exported aliases may identify one requirement, but they must
          * agree on the complete compiler contract, not just its registers. */
@@ -1133,6 +1192,44 @@ static uint16_t enum_fn_regs(const char *gname)
     return 0;
 }
 
+/* LOCAL: plain C functions of libSystem whose parameters are only data (numbers, buffers, locks; at most six,
+ * none a function, a block or an object) and whose result is one integer or pointer, or nothing. Without a type
+ * every call of one had its registers and stack searched for guest callbacks, which cost several times the call
+ * itself, and apps call these most of all. They take the raw path (hao_plan.raw). Not here: variadic functions,
+ * floating-point arguments or results, bool results (narrowret_gen.inc), cancellation points, anything that
+ * keeps a callback. The name counts only for a function in /usr/lib/system: a sanitizer's malloc keeps the
+ * general path. */
+static bool plain_c(const char *gname, uint64_t native)
+{
+    static const char *const fns[] = {
+        "_malloc", "_calloc", "_realloc", "_reallocf", "_free", "_valloc", "_posix_memalign", "_aligned_alloc",
+        "_malloc_size", "_malloc_good_size", "_malloc_default_zone", "_malloc_zone_malloc", "_malloc_zone_calloc",
+        "_malloc_zone_realloc", "_malloc_zone_free", "_malloc_zone_memalign", "_malloc_zone_valloc",
+        "_malloc_zone_from_ptr",
+        "_memcpy", "_memmove", "_memset", "_memcmp", "_memchr", "_memmem", "_bcopy", "_bzero", "___bzero", "_bcmp",
+        "_memset_pattern4", "_memset_pattern8", "_memset_pattern16", "___memcpy_chk", "___memmove_chk", "___memset_chk",
+        "_strlen", "_strnlen", "_strcmp", "_strncmp", "_strcasecmp", "_strncasecmp", "_strcpy", "_strncpy", "_strcat",
+        "_strncat", "_strlcpy", "_strlcat", "_strchr", "_strrchr", "_strstr", "_strspn", "_strcspn", "_strdup",
+        "_strndup", "___strlcpy_chk", "___strlcat_chk", "___strcpy_chk", "___strncpy_chk", "___strcat_chk",
+        "_os_unfair_lock_lock", "_os_unfair_lock_unlock", "_os_unfair_lock_lock_with_options",
+        "_os_unfair_lock_lock_with_flags", "_os_unfair_lock_assert_owner", "_os_unfair_lock_assert_not_owner",
+        "_pthread_mutex_lock", "_pthread_mutex_trylock", "_pthread_mutex_unlock", "_pthread_rwlock_rdlock",
+        "_pthread_rwlock_wrlock", "_pthread_rwlock_tryrdlock", "_pthread_rwlock_trywrlock", "_pthread_rwlock_unlock",
+        "_pthread_cond_signal", "_pthread_cond_broadcast", "_pthread_getspecific", "_pthread_setspecific",
+        "_pthread_self", "_pthread_equal", "_pthread_main_np", "_pthread_threadid_np", "_pthread_mach_thread_np",
+        "_mach_absolute_time", "_mach_continuous_time", "_mach_approximate_time", "_mach_timebase_info",
+        "_clock_gettime", "_clock_gettime_nsec_np", "_gettimeofday", "_time", "_semaphore_signal",
+    };
+    bool named = false;
+    for (size_t k = 0; !named && k < sizeof fns / sizeof *fns; k++) named = !strcmp(gname, fns[k]);
+    if (!named) return false;
+    Dl_info di;
+    hao_crit_enter();
+    bool ok = dladdr((void *)(uintptr_t)native, &di) && di.dli_fname && !strncmp(di.dli_fname, "/usr/lib/system/", 16);
+    hao_crit_leave();
+    return ok;
+}
+
 static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao_if_view *v, const hao_if_rec *r, int tsrc,
                       char tkind, const char *tenc)
 {
@@ -1149,14 +1246,15 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
     uint64_t gh = 0, nh = 0;
     bool thunk = r && (r->flags & HAO_IFR_THUNK) && !hao_opt.no_thunks && hao_thunks_pair(v->str + r->thunk, &gh, &nh);
     if (r && (r->flags & HAO_IFR_THUNK) && !thunk) __atomic_fetch_add(&st_thunk_missing, 1, __ATOMIC_RELAXED);
-    if (!tsrc && hao_swift_fixed_abi(gname)) {
+    bool plain = !tsrc && !p->swiftcall && !p->swift_enum && plain_c(gname, native);
+    if (!tsrc && (plain || hao_swift_fixed_abi(gname))) {
         /* before the unit: a unit's argument mask for these may mark the caller's own
          * address as code, and a thunk in its place breaks the comparison */
         p->cls = HAO_BR_EXACT;
         p->src = HAO_BRS_SWIFTABI;
         p->flags |= HAO_PLAN_MASKED;
         p->argmask = 0;
-        p->raw = hao_swift_runtime_raw(gname);
+        p->raw = plain || hao_swift_runtime_raw(gname);
     } else if (r && (r->flags & HAO_IFR_THUNK) && !thunk && !(r->flags & HAO_IFR_SIG)) {
         /* The unit requires this adapter and supplies no abi.c equivalent.
          * Losing the pair does not make the raw calling convention safe. */
@@ -1720,9 +1818,9 @@ int hao_bridge_bind(const char *gname, const char *nname, uint64_t native)
     hao_bridge_init();
     if (!native) return HAO_BR_UNKNOWN;
     uint64_t at = typed_at(native);
-    const struct mach_header_64 *dh = (const struct mach_header_64 *)dyld_image_header_containing_address((const void *)(uintptr_t)at);
+    const struct mach_header_64 *dh = (const struct mach_header_64 *)hao_image_header_at((const void *)(uintptr_t)at);
     addr_type o;
-    type_at(at, dh, dh ? dyld_image_path_containing_address((const void *)(uintptr_t)at) : NULL, gname, nname ? nname : gname, &o);
+    type_at(at, dh, dh ? hao_image_path_at((const void *)(uintptr_t)at) : NULL, gname, nname ? nname : gname, &o);
     /* native_sym binds a function with a trap under another name to the trap (hao_bridge_trap_at) */
     uint64_t trap = 0;
     const char *tn;
@@ -1742,7 +1840,7 @@ int hao_bridge_bind(const char *gname, const char *nname, uint64_t native)
     } else if (o.other && tmp.cls != HAO_BR_UNKNOWN) __atomic_fetch_add(&st_alias_typed, 1, __ATOMIC_RELAXED);
     alias_report(gname, &o);
     if ((tmp.cls == HAO_BR_UNKNOWN || tmp.src == HAO_BRS_THISRET) && dh) {
-        cxx_fail_closed(&tmp, nname ? nname : gname, dyld_image_path_containing_address((const void *)(uintptr_t)at));
+        cxx_fail_closed(&tmp, nname ? nname : gname, hao_image_path_at((const void *)(uintptr_t)at));
         if (tmp.cls != HAO_BR_REFUSED && o.cxx_why) cxx_refuse(&tmp, gname, o.cxx_why);
     }
     const hao_plan *p = publish(&tmp, nname ? nname : gname);

@@ -1770,7 +1770,7 @@ static void msgsend_invocation_arg(hao_thread *t, Class cls, id inv, uint64_t *b
     if (!ty || ty[0] != '^' || ty[1] != '?') return;
     uint64_t g;
     memcpy(&g, (const void *)(uintptr_t)c->x[2], 8);   /* a '^?' argument: 8 bytes there */
-    if (!hao_is_guest_function(g)) return;
+    if (!hao_is_guest_callee(g)) return;
     *buf = hao_thunk_for(g);
     c->x[2] = (uint64_t)(uintptr_t)buf;
 }
@@ -1888,6 +1888,11 @@ typedef struct msg_record {
     uint8_t va_list_arg, va_g, va_f;
     bool simple, fnret, memret, varsniff, enum_candidate;
     bool va_candidate;          /* the selector can have a variadic recipe: va_plan decides at each message */
+    bool fmtattr;               /* LOCAL: hao_fmtattr_sel knows the selector: a search by name, once and not at each message */
+    bool special;               /* LOCAL: one of the selectors msgsend treats by name (special_sel) */
+    bool block_result;          /* LOCAL: msgsend_result's two questions about the encoding */
+    char narrow;
+    uint8_t regs;               /* LOCAL: hao_sig_pointer_regs */
 } msg_record;
 
 #define MSG_REC_BUCKETS 8192
@@ -1988,6 +1993,7 @@ static const char *method_types(Class cls, SEL sel)
  * derive them per message. types: method_types's (current at ep). forwarded: the encoding is recv's
  * -methodSignatureForSelector:'s (in fwdbuf). *fresh: varsniff decoded imp just now
  * (msgsend_varsniff_with reports it once). */
+static bool special_sel(SEL sel);
 static void msg_rec_make(msg_record *r, hao_thread *t, id recv, Class cls, SEL sel, IMP imp, const char *types,
                          uint32_t ep, bool forwarded, char *fwdbuf, size_t fwdsize, bool *fresh)
 {
@@ -2013,7 +2019,27 @@ static void msg_rec_make(msg_record *r, hao_thread *t, id recv, Class cls, SEL s
     r->varsniff = !hao_opt.no_varsniff &&
                   hao_varsniff_imp((uint64_t)(uintptr_t)imp, !hao_bridge_in_signal_handler(t), &g, &f, fresh);
     r->va_g = (uint8_t)g;
+    r->fmtattr = hao_fmtattr_sel(sel_getName(sel)) != NULL;
+    r->special = special_sel(sel);
+    r->narrow = hao_narrowret_kind_for_enc(r->enc);
+    r->block_result = !r->narrow && r->enc && r->enc[0] == '@' && r->enc[1] == '?';
+    r->regs = r->varsniff || r->va_candidate || r->va_list_arg || r->fmtattr || forwarded ? 0xff : (uint8_t)hao_sig_pointer_regs(r->sig);
     r->va_f = (uint8_t)f;
+}
+
+/* LOCAL: msgsend_result from the record */
+static inline void record_result(hao_cpu *c, const msg_record *r)
+{
+    if (r->narrow) c->x[0] = hao_narrowret_extend(c->x[0], r->narrow);
+    else if (r->block_result && c->x[0]) hao_note_native_block(c->x[0]);
+}
+/* LOCAL: the selectors msgsend looks at itself */
+static SEL sel_mfs, sel_imfs;
+static bool special_sel(SEL sel)
+{
+    if (!sel_mfs) { sel_imfs = sel_registerName("instanceMethodForSelector:"); sel_mfs = sel_registerName("methodForSelector:"); }
+    return !sel || sel == sel_setarg || sel == sel_vwb || sel == sel_vwt || sel == sel_iwb || sel == sel_gv || sel == sel_gvs ||
+           sel == sel_mfs || sel == sel_imfs;
 }
 
 /* What a guest message reached (the counters hao_bridge_stats reports) */
@@ -2087,6 +2113,14 @@ static int msgsend(hao_thread *t, uint64_t kind)
         types = method_types(cls, sel);
         if (keep) r = msg_rec_find((uintptr_t)cls, (uintptr_t)sel, (uintptr_t)imp, types, ep);
     }
+    if (r && !r->special && !r->fmtattr && !r->varsniff && !r->va_candidate && !r->va_list_arg && !r->enum_candidate && !r->fnret && r->simple) {
+        /* LOCAL: nothing about this method needs more than its arguments prepared and its result widened: most messages */
+        hao_thunk_native_blocks_in(t, r->regs);
+        if (r->codeslots) hao_thunk_native_code_slots(t, r->codeslots);
+        hao_native_invoke((uint64_t)(uintptr_t)imp, c, 16);
+        record_result(c, r);
+        return MSG_NATIVE;
+    }
     hao_thunk_native_blocks(t);                 /* guest blocks passed as arguments */
     /* argument conversions by class and selector, once for every native path below (a variadic
      * one too: -[NSUnarchiver decodeValuesOfObjCTypes:]) */
@@ -2131,7 +2165,7 @@ static int msgsend(hao_thread *t, uint64_t kind)
      * false). Give this one SDK-annotated selector the guarded signature
      * fallback in msgsend_varsniff; that helper still requires a Foundation
      * image and a scalar encoding matching the SDK format table. */
-    if ((r->varsniff || hao_fmtattr_sel(sel_getName(sel))) &&
+    if ((r->varsniff || r->fmtattr) &&
         msgsend_varsniff(t, cls, sel, imp, enc)) return MSG_NATIVE;
     /* native methods taking a va_list ([1{__va_list_tag=...}] in the x86
      * encoding): the guest passes an arm64 va_list (pointer to its stack
@@ -2164,10 +2198,8 @@ static int msgsend(hao_thread *t, uint64_t kind)
     hao_objc_enum_result(c, enum_result);
     if (fnret) msgsend_fnret(c);
     /* -methodForSelector: / +instanceMethodForSelector: hand out an IMP: its type now, from its method */
-    static SEL mfs, imfs;
-    if (!mfs) { imfs = sel_registerName("instanceMethodForSelector:"); mfs = sel_registerName("methodForSelector:"); }
-    if ((sel == mfs || sel == imfs) && arg && c->x[0]) {
-        Class k = sel == imfs ? (Class)recv : object_getClass(recv);
+    if (r->special && (sel == sel_mfs || sel == sel_imfs) && arg && c->x[0]) {
+        Class k = sel == sel_imfs ? (Class)recv : object_getClass(recv);
         Method m = k ? class_getInstanceMethod(k, (SEL)(uintptr_t)arg) : NULL;
         if (m && (uint64_t)(uintptr_t)method_getImplementation(m) == c->x[0])
             hao_bridge_note_imp(c->x[0], method_getTypeEncoding(m), arg);
@@ -2479,6 +2511,9 @@ static struct enum_method {
 };
 #define NENUM_METHODS (sizeof enum_methods / sizeof *enum_methods)
 static pthread_once_t enum_once = PTHREAD_ONCE_INIT;
+/* LOCAL FIX: the thread inside enum_init. A guest that registers a malloc zone gets called from enum_init's own
+ * allocations; those callbacks are plain C, not messages, and must not wait for the once they are inside of. */
+static pthread_t enum_owner;
 static bool enum_ready;   /* enum_init has run: its selectors and the definitions file's rows are visible (release/acquire) */
 static struct enum_method *defs_enums;
 static unsigned ndefs_enums;
@@ -2553,6 +2588,7 @@ int hao_objc_enum_defs_parse(const hao_defs_src *s, unsigned *rows, char *why, s
 }
 static void enum_init(void)
 {
+    __atomic_store_n(&enum_owner, pthread_self(), __ATOMIC_RELEASE);
     for (unsigned i = 0; i < NENUM_METHODS; i++)
         if (!hao_test_switches || !enum_hidden(enum_methods[i].owner))
             enum_methods[i].sel = sel_registerName(enum_methods[i].name);   /* a hidden row keeps no selector */
@@ -2580,6 +2616,7 @@ static void enum_init(void)
         else { enum_row(e->tail - 1)->next = i + 1; e->tail = i + 1; }
     }
     __atomic_store_n(&enum_ready, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&enum_owner, NULL, __ATOMIC_RELEASE);
 }
 /* A guest type-encoding string with its BOOL codes ('B') as x86_64's ('c'):
  * only type codes, never a struct or union name ({Name=...}) or a quoted
@@ -2680,6 +2717,7 @@ static bool enum_candidate(SEL sel)
      * Once it has, every call skips the section (a guest message send or
      * untyped callback each). */
     if (!__atomic_load_n(&enum_ready, __ATOMIC_ACQUIRE)) {
+        if (pthread_equal(__atomic_load_n(&enum_owner, __ATOMIC_ACQUIRE), pthread_self())) return false;   /* LOCAL FIX */
         hao_crit_enter();
         pthread_once(&enum_once, enum_init);
         hao_crit_leave();
@@ -2819,3 +2857,7 @@ uint64_t hao_objc_variadic_imp_trap(uint64_t imp, bool decode)
     if (hao_opt.no_varsniff || !hao_varsniff_imp(imp, decode, &g, &f, &fresh)) return 0;
     return hao_trap_address("(native variadic IMP)", trap_bare_variadic, imp);
 }
+
+/* LOCAL FIX: enum_init allocates; run it before libSystem's fork handlers lock malloc,
+ * since a guest malloc zone's callback made there reaches hao_objc_enum_args. */
+void hao_objc_enum_fork_prepare(void) { pthread_once(&enum_once, enum_init); }

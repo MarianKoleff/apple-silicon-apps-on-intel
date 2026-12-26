@@ -24,6 +24,10 @@
 #include <string.h>
 #include <unistd.h>
 
+/* parts of the translator macho.c calls and this test does not have */
+void hao_jit_drop(uint64_t lo, uint64_t hi, bool known) { (void)lo; (void)hi; (void)known; }
+void hao_oom(const char *what) { fprintf(stderr, "out of memory: %s\n", what); abort(); }
+
 static int fails;
 static char good_path[1100], bad_path[1100];
 

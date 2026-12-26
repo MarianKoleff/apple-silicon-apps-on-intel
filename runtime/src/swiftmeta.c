@@ -63,6 +63,7 @@
  * ordinary process; boot argument hao_no_swift_thunks=1 in a
  * HAO_TEST_SWITCHES build); no thunks without JIT memory.
  */
+#include "hao/sysimage.h"
 #include "hao/runtime.h"
 #include "hao/gmap.h"
 #include "hao/code.h"
@@ -191,6 +192,7 @@ typedef struct {
     size_t na, capa;
     struct { uint64_t vwt; bool en; } *vwt;   /* value witness tables found */
     size_t nv, capv;
+    uint32_t *vset; size_t vset_n;      /* LOCAL: note_vwt */
     bool oom;
     /* slots mode (hao_swiftmeta_slots): no fields are noted; every relative indirect(able) reference whose slot
      * lies outside the image goes to slot(sctx, ...), and the records it reaches are walked once each */
@@ -366,7 +368,22 @@ static void note_abs(walk *w, uint64_t slot, int kind)
 static void note_vwt(walk *w, uint64_t vwt, bool en)
 {
     if (w->slot || !vwt || !in_img(w, vwt, en ? 112 : 88)) return;
-    for (size_t k = 0; k < w->nv; k++) if (w->vwt[k].vwt == vwt) return;
+    /* LOCAL: known already? by hash (number + 1): a large app has tens of thousands, each was compared with all before it */
+    if (2 * w->nv >= w->vset_n) {
+        size_t n = w->vset_n ? 2 * w->vset_n : 1024;
+        uint32_t *set = calloc(n, sizeof *set);
+        if (!set) { w->oom = true; return; }
+        for (size_t k = 0; k < w->nv; k++) {
+            size_t h = (w->vwt[k].vwt * 0x9E3779B97F4A7C15ull >> 20) & (n - 1);
+            while (set[h]) h = (h + 1) & (n - 1);
+            set[h] = (uint32_t)k + 1;
+        }
+        free(w->vset);
+        w->vset = set;
+        w->vset_n = n;
+    }
+    size_t h = (vwt * 0x9E3779B97F4A7C15ull >> 20) & (w->vset_n - 1);
+    for (; w->vset[h]; h = (h + 1) & (w->vset_n - 1)) if (w->vwt[w->vset[h] - 1].vwt == vwt) return;
     if (w->nv == w->capv) {
         size_t c = w->capv ? 2 * w->capv : 64;
         void *p = realloc(w->vwt, c * sizeof *w->vwt);
@@ -374,6 +391,7 @@ static void note_vwt(walk *w, uint64_t vwt, bool en)
         w->vwt = p;
         w->capv = c;
     }
+    w->vset[h] = (uint32_t)w->nv + 1;
     w->vwt[w->nv].vwt = vwt;
     w->vwt[w->nv++].en = en;
     for (int k = 0; k < 8; k++) note_abs(w, vwt + 8ull * k, K_VWT);
@@ -1043,9 +1061,13 @@ static void replacements(walk *w)
 /* [lo, hi) holds the entries made so far (hi is published after an entry is
  * written), [hi, cap) is room for the entries made at run time (key path
  * patterns, below) */
-static struct { uint64_t lo, hi, cap; hao_image *img; } islands[MAX_ISLANDS];
+static struct { uint64_t lo, hi, cap; hao_image *img;
+                uint64_t dyn; } islands[MAX_ISLANDS];   /* [lo, dyn): made at load, sorted by target (sort_ents) */
 static uint32_t n_islands;      /* published count: entries below it are complete */
-#define DYN_SLOTS 1024          /* room per image for run-time entries */
+#define DYN_SLOTS 1024          /* room per image for run-time entries; more is made when it is used up (dyn_entry) */
+/* LOCAL ADDITION: an island is filled in pieces of this size. One write may have 8 MB at most (WX_SLOT, jit.c), and an app of
+ * 300 MB of Swift has more entries than that (one: 9 MB); small enough that an ordinary test has several pieces. */
+#define ISLAND_PIECE (64u << 10)
 
 bool hao_swiftmeta_is_island(uint64_t a)
 {
@@ -1153,18 +1175,41 @@ static size_t rewrite(hao_image *img, const struct ent *e, size_t n)
     return done;
 }
 
-static int cmp_target(const void *a, const void *b)
+/* LOCAL: by target, bridge and field, or by field alone, digit by digit from the lowest (a browser has 0.2 million of them, sorted
+ * four times at every start; qsort took a tenth of the time before the app's first instruction). Digits all entries share are skipped,
+ * and of several with one field the first in the old order stays first. */
+static void sort_ents(struct ent *e, size_t n, bool field_only)
 {
-    const struct ent *x = a, *y = b;
-    if (x->target != y->target) return (x->target > y->target) - (x->target < y->target);
-    if (x->bridge != y->bridge) return (x->bridge > y->bridge) - (x->bridge < y->bridge);
-    return (x->field > y->field) - (x->field < y->field);
-}
-
-static int cmp_field(const void *a, const void *b)
-{
-    const struct ent *x = a, *y = b;
-    return (x->field > y->field) - (x->field < y->field);
+    struct ent *a = e, *b = n > 1 ? malloc(n * sizeof *b) : NULL, *other = b;
+    if (n < 2) return;
+    for (int key = 0; key < (field_only ? 1 : 3); key++) {
+        uint64_t all_or = 0, all_and = UINT64_MAX;
+#define KEY(x) (key == 0 ? (x).field : key == 1 ? (x).bridge : (x).target)
+        for (size_t k = 0; k < n; k++) { all_or |= KEY(e[k]); all_and &= KEY(e[k]); }
+        for (int shift = 0; shift < 64; shift += 11) {
+            if (!(((all_or ^ all_and) >> shift) & 2047)) continue;
+            if (!other) {                                            /* no memory: slowly, in place */
+                for (size_t gap = n / 2; gap; gap /= 2)
+                    for (size_t k = gap; k < n; k++) {
+                        struct ent x = e[k];
+                        size_t q = k;
+#define AFTER(y, z) (!field_only && (y).target != (z).target ? (y).target > (z).target : !field_only && (y).bridge != (z).bridge ? (y).bridge > (z).bridge : (y).field > (z).field)
+                        for (; q >= gap && AFTER(e[q - gap], x); q -= gap) e[q] = e[q - gap];
+                        e[q] = x;
+                    }
+                return;
+            }
+            uint32_t at[2049] = {0};
+            for (size_t k = 0; k < n; k++) at[((KEY(a[k]) >> shift) & 2047) + 1]++;
+            for (int k = 0; k < 2048; k++) at[k + 1] += at[k];
+            for (size_t k = 0; k < n; k++) b[at[(KEY(a[k]) >> shift) & 2047]++] = a[k];
+            struct ent *x = a; a = b; b = x;
+        }
+#undef KEY
+#undef AFTER
+    }
+    if (a != e) memcpy(e, a, n * sizeof *e);
+    free(other);
 }
 
 /* ----------------------------------------------------------------- image */
@@ -1184,7 +1229,7 @@ static int cmp_field(const void *a, const void *b)
 static void abs_slots(walk *w)
 {
     if (!w->na || w->oom) return;
-    qsort(w->a, w->na, sizeof *w->a, cmp_target);
+    sort_ents(w->a, w->na, false);
     uint64_t *fn = malloc(w->na * sizeof *fn);
     uint8_t *taken = calloc(w->na, 1);
     if (!fn || !taken) { free(fn); free(taken); return; }
@@ -1206,7 +1251,7 @@ static void abs_slots(walk *w)
         w->a[m] = w->a[k];
         w->a[m++].target = t;
     }
-    qsort(w->a, m, sizeof *w->a, cmp_field);
+    sort_ents(w->a, m, true);
     size_t u = 0;
     for (size_t k = 0; k < m; k++) if (!u || w->a[k].field != w->a[u - 1].field) w->a[u++] = w->a[k];
     st_fields += rewrite(w->img, w->a, u);
@@ -1394,10 +1439,11 @@ void hao_swiftmeta_image(hao_image *img)
     abs_slots(&w);
     free(w.a);
     free(w.vwt);
+    free(w.vset);
     if (w.oom || !w.n) { free(w.e); return; }
 
     /* one island entry per distinct target and reverse signature */
-    qsort(w.e, w.n, sizeof *w.e, cmp_target);
+    sort_ents(w.e, w.n, false);
     size_t nt = 0;
     for (size_t k = 0; k < w.n; k++)
         if (!k || w.e[k].target != w.e[k - 1].target || w.e[k].bridge != w.e[k - 1].bridge) nt++;
@@ -1426,34 +1472,41 @@ void hao_swiftmeta_image(hao_image *img)
     }
     size_t t = 0;
     uint64_t prev = 0, prev_bridge = 0;
-    hao_wx_win win;
-    uint8_t *iw = island_open(isl, size, &win);
-    if (!iw) {
-        st_unplaced += w.n;
-        free(w.e);
-        return;
+    size_t k = 0;
+    for (uint64_t off = 0; off < size; off += ISLAND_PIECE) {
+        uint64_t len = size - off < ISLAND_PIECE ? size - off : ISLAND_PIECE, used = 0;
+        hao_wx_win win;
+        uint8_t *iw = island_open(isl + off, len, &win);
+        if (!iw) {                                       /* a frozen fork child: at the first piece or never */
+            st_unplaced += w.n;
+            free(w.e);
+            return;
+        }
+        for (; k < w.n; k++) {
+            uint64_t g = w.e[k].target;
+            bool different = !k || g != prev || w.e[k].bridge != prev_bridge;
+            uint64_t at = (t + (k && different)) * ISLAND_SLOT;
+            if (at >= off + len) break;                  /* the next piece's */
+            if (k && different) t++;
+            if (different) { emit_entry(iw + (at - off), g, w.e[k].bridge); used = at - off + ISLAND_SLOT; }
+            prev = g;
+            prev_bridge = w.e[k].bridge;
+            w.e[k].target = (uint64_t)(uintptr_t)(isl + at);   /* now: the entry */
+        }
+        memset(iw + used, 0xcc, len - used);
+        island_close(&win, len);
     }
-    for (size_t k = 0; k < w.n; k++) {
-        uint64_t g = w.e[k].target;
-        bool different = !k || g != prev || w.e[k].bridge != prev_bridge;
-        if (k && different) t++;
-        if (different) emit_entry(iw + t * ISLAND_SLOT, g, w.e[k].bridge);
-        prev = g;
-        prev_bridge = w.e[k].bridge;
-        w.e[k].target = (uint64_t)(uintptr_t)(isl + t * ISLAND_SLOT);   /* now: the entry */
-    }
-    memset(iw + nt * ISLAND_SLOT, 0xcc, size - nt * ISLAND_SLOT);
-    island_close(&win, size);
     /* publish the island before any field points at it */
     islands[slot].lo = (uint64_t)(uintptr_t)isl;
     islands[slot].hi = (uint64_t)(uintptr_t)isl + nt * ISLAND_SLOT;
     islands[slot].cap = (uint64_t)(uintptr_t)isl + size;
     islands[slot].img = img;
+    islands[slot].dyn = islands[slot].hi;
     __atomic_store_n(&n_islands, slot + 1, __ATOMIC_RELEASE);
     st_islands_bytes += size;
 
     /* rewrite the fields; one reached twice (a layout string two metadata records share) once */
-    qsort(w.e, w.n, sizeof *w.e, cmp_field);
+    sort_ents(w.e, w.n, true);
     size_t m = 0;
     for (size_t k = 0; k < w.n; k++) if (!m || w.e[k].field != w.e[m - 1].field) w.e[m++] = w.e[k];
     size_t done = rewrite(img, w.e, m);
@@ -1720,44 +1773,81 @@ void hao_swiftmeta_fork_child(void)
         if (afp_tab[h].key && !afp_tab[h].rec) afp_tab[h].key = 0;
 }
 
+/* LOCAL ADDITION: the entries made at run time, guest function -> entry (dyn_lock held). They were compared one by one. */
+static hao_gmap dyn_made = HAO_GMAP_INIT(2, 1, 6, 20);
+#define DYN_MORE (8 * DYN_SLOTS)        /* room in a further island of an image */
+
+/* room for SLOTS run-time entries of img in an island of its own (dyn_lock held): its index, or MAX_ISLANDS */
+static uint32_t dyn_island(hao_image *img, uint64_t slots)
+{
+    uint32_t n = __atomic_load_n(&n_islands, __ATOMIC_ACQUIRE);
+    if (n >= MAX_ISLANDS) return MAX_ISLANDS;
+    uint64_t size = align_up(slots * ISLAND_SLOT, (uint64_t)getpagesize());
+    /* a cache image's [base, base+vmsize) is its __TEXT, where patterns and layout strings lie */
+    uint8_t *isl = island_place(img, img->base, img->base + img->vmsize, size);
+    if (!isl) { st_isl_failed++; return MAX_ISLANDS; }
+    hao_wx_win win;
+    uint8_t *iw = island_open(isl, size, &win);
+    if (!iw) return MAX_ISLANDS;
+    memset(iw, 0xcc, size);
+    island_close(&win, size);
+    islands[n].lo = islands[n].hi = (uint64_t)(uintptr_t)isl;
+    islands[n].cap = (uint64_t)(uintptr_t)isl + size;
+    islands[n].img = img;
+    islands[n].dyn = islands[n].lo;
+    st_islands_bytes += size;
+    __atomic_store_n(&n_islands, n + 1, __ATOMIC_RELEASE);
+    return n;
+}
+
 /* an island entry for guest function g of img, made now if need be (dyn_lock held); 0 if none can be */
 static uint64_t dyn_entry(hao_image *img, uint64_t g, uint64_t field)
 {
-    uint32_t n = __atomic_load_n(&n_islands, __ATOMIC_ACQUIRE), k;
-    for (k = 0; k < n && islands[k].img != img; k++) { }
-    if (k == n) {                                        /* an image with no static entries: its island now */
-        if (n >= MAX_ISLANDS) return 0;
-        uint64_t size = align_up(DYN_SLOTS * ISLAND_SLOT, (uint64_t)getpagesize());
-        /* a cache image's [base, base+vmsize) is its __TEXT, where patterns and layout strings lie */
-        uint8_t *isl = island_place(img, img->base, img->base + img->vmsize, size);
-        if (!isl) { st_isl_failed++; return 0; }
-        hao_wx_win win;
-        uint8_t *iw = island_open(isl, size, &win);
-        if (!iw) return 0;
-        memset(iw, 0xcc, size);
-        island_close(&win, size);
-        islands[n].lo = islands[n].hi = (uint64_t)(uintptr_t)isl;
-        islands[n].cap = (uint64_t)(uintptr_t)isl + size;
-        islands[n].img = img;
-        st_islands_bytes += size;
-        __atomic_store_n(&n_islands, n + 1, __ATOMIC_RELEASE);
+    uint32_t n = __atomic_load_n(&n_islands, __ATOMIC_ACQUIRE), last = MAX_ISLANDS;
+    const uint64_t *made = hao_gmap_get1(&dyn_made, g);
+    if (made && hao_near_range(made[1], field, field + 4, ISLAND_SLOT)) return made[1];
+    /* LOCAL ADDITION: a binary search of the entries made at load. Each was compared before, looking its island up
+     * among all of them: a key path of an app the size of a browser (tens of thousands of entries) took about a
+     * millisecond, on its main thread and with dyn_lock held. */
+    for (uint32_t k = 0; k < n; k++) {
+        if (islands[k].img != img) continue;
+        last = k;
+        uint64_t lo = 0, hi = (islands[k].dyn - islands[k].lo) / ISLAND_SLOT;
+        while (lo < hi) {   /* the first entry whose target is not below g */
+            uint64_t mid = (lo + hi) / 2, t;
+            memcpy(&t, (const void *)(uintptr_t)(islands[k].lo + mid * ISLAND_SLOT + 2), 8);
+            if (t < g) lo = mid + 1; else hi = mid;
+        }
+        for (uint64_t e = islands[k].lo + lo * ISLAND_SLOT; e < islands[k].dyn; e += ISLAND_SLOT) {
+            uint64_t bridge, t;
+            memcpy(&t, (const void *)(uintptr_t)(e + 2), 8);
+            if (t != g) break;
+            memcpy(&bridge, (const void *)(uintptr_t)(e + ISLAND_BRIDGE), 8);
+            if (bridge == (uint64_t)(uintptr_t)hao_callback_entry)
+                return hao_near_range(e, field, field + 4, ISLAND_SLOT) ? e : 0;
+        }
     }
-    for (uint64_t e = islands[k].lo; e < islands[k].hi; e += ISLAND_SLOT) {
-        uint64_t bridge;
-        memcpy(&bridge, (const void *)(uintptr_t)(e + ISLAND_BRIDGE), 8);
-        if (bridge == (uint64_t)(uintptr_t)hao_callback_entry && hao_swiftmeta_island_target(e) == g)
-            return hao_near_range(e, field, field + 4, ISLAND_SLOT) ? e : 0;
+    /* LOCAL ADDITION: a further island when the last one is full. An app has more key paths than DYN_SLOTS (one:
+     * about 8000), and those past the room took the NX-fault path: slow, and without the mark that says where a Swift
+     * result goes. */
+    if (last == MAX_ISLANDS) last = dyn_island(img, DYN_SLOTS);
+    else if (islands[last].hi + ISLAND_SLOT > islands[last].cap) {
+        uint32_t more = dyn_island(img, DYN_MORE);
+        last = more == MAX_ISLANDS ? dyn_island(img, DYN_SLOTS) : more;
     }
-    uint64_t e = islands[k].hi;
-    if (e + ISLAND_SLOT > islands[k].cap) { st_dyn_full++; return 0; }
+    if (last == MAX_ISLANDS) { st_dyn_full++; return 0; }
+    uint64_t e = islands[last].hi;
     if (!hao_near_range(e, field, field + 4, ISLAND_SLOT)) return 0;
     hao_wx_win win;
     uint8_t *iw = island_open((void *)(uintptr_t)e, ISLAND_SLOT, &win);
     if (!iw) return 0;
     emit_entry(iw, g, 0);
     island_close(&win, ISLAND_SLOT);
-    __atomic_store_n(&islands[k].hi, e + ISLAND_SLOT, __ATOMIC_RELEASE);
+    __atomic_store_n(&islands[last].hi, e + ISLAND_SLOT, __ATOMIC_RELEASE);
     st_entries++;
+    bool fresh = false;
+    uint64_t *slot = hao_gmap_claim1(&dyn_made, g, &fresh);
+    if (slot && fresh) { slot[1] = e; hao_gmap_publish1(&dyn_made, slot, g); }
     return e;
 }
 

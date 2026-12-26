@@ -241,6 +241,7 @@ enum {
     FMOV_X8_D0 = 0x9e660008, LDR_X0_X1_X8 = 0xf8686820, CSEL_X0_X8_X1 = 0x9a810100, LDR_X8_LIT = 0x58000008,
     MOVK_X8 = 0xf2a00028, NOP = 0xd503201f,
     CBZ_X0_P8 = 0xb4000040, CBZ_X8_P8 = 0xb4000048, B_P8 = 0x14000002, B_SELF = 0x14000000, BL_P8 = 0x94000002,
+    ADRP_X16 = 0x90000010, LDR_X16_X16 = 0xf9400210, BR_X16 = 0xd61f0200, BRAA_X16_X17 = 0xd71f0a11, BR_X9 = 0xd61f0120,
 };
 
 static void test_x8(void)
@@ -281,6 +282,12 @@ static void test_x8(void)
     X8(true, STP_FP_LR_PRE, BL_P8, RET, STR_X0_X8, RET);
     X8(false, BL_P8, RET, MOV_X8_X0, STR_X0_X8, RET);
     X8(false, MOV_X8_X0, BL_P8, RET, STR_X0_X8, RET);
+    /* a stub reached with x8 unwritten passes it on to another image; other indirect branches are not stubs */
+    X8(true, STP_FP_LR_PRE, BL_P8, RET, ADRP_X16, LDR_X16_X16, BR_X16);
+    X8(true, B_P8, RET, ADRP_X16, LDR_X16_X16, BRAA_X16_X17);
+    X8(false, MOV_X8_X0, BL_P8, RET, ADRP_X16, LDR_X16_X16, BR_X16);
+    X8(false, BL_P8, RET, ADRP_X16, LDR_X16_X16, BR_X9);
+    X8(false, ADRP_X16, LDR_X16_X16, BR_X16);
     printf("x8 walk: %d cases\n", n_x8);
 }
 

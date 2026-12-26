@@ -66,6 +66,10 @@ typedef struct hsig {
     bool va;            /* a variadic function's: args are its fixed arguments (".", a callback's only) */
     char va_kind;       /* the format family typing its variadic slots ('p', 'C', 's'; 0 none) */
     int8_t va_fmt;      /* index of that format among the fixed arguments */
+    /* LOCAL: a callback of numbers and pointers that all travel in registers, and such a result (quick_callback): how many of each
+     * kind, how the general ones are widened (0: 8 bytes; else the size, 0x80 signed), which are blocks and which vector ones floats */
+    bool quick;
+    uint8_t ngpr, nfpr, gext[6], gblocks, fsingle;
     htype args[];       /* nargs (at most MAXARGS) */
 } hsig;
 
@@ -726,6 +730,18 @@ static hsig *parse_sig(const char *enc)
         if (s->args[k].size_max > MAXSIZE) s->unmarshalable = true;
     }
     s->simple = !s->va && sig_simple(s);
+    s->quick = !s->va && !s->unmarshalable && !s->ret.ld && !s->ret.hfa && strchr("vifd", s->ret.kind) && s->ret.size <= 8;
+    for (int k = 0; k < s->nargs && s->quick; k++) {
+        const htype *a = &s->args[k];
+        if (a->ld || a->hfa || a->size > 8 || a->size < 1) s->quick = false;
+        else if (a->kind == 'i' && s->ngpr < 6) {
+            if (a->block) s->gblocks |= (uint8_t)(1u << s->ngpr);
+            s->gext[s->ngpr++] = a->size == 8 ? 0 : (uint8_t)(a->size | (a->sgn ? 0x80 : 0));
+        } else if ((a->kind == 'f' || a->kind == 'd') && s->nfpr < 8) {
+            if (a->kind == 'f') s->fsingle |= (uint8_t)(1u << s->nfpr);
+            s->nfpr++;
+        } else s->quick = false;
+    }
     s->codeslots = s->unmarshalable ? 0 : arm64_code_slots(s);
     s->fnret = s->ret.kind == 'i' && s->ret.code && !s->ret.block;
     hsig *fit = realloc(s, sizeof *s + (size_t)s->nargs * sizeof(htype));   /* kept for the process: no slack */
@@ -795,6 +811,23 @@ void hao_sig_msgsend_facts(const void *sig, bool *simple, unsigned *codeslots, b
     *codeslots = s ? s->codeslots : 0;
     *fnret = s && s->fnret;
     *memret = s && s->ret.kind == 's' && (s->ret.ld ? !s->ret.nst0 : sysv_class_mem(&s->ret));
+}
+
+/* LOCAL: the registers x0-x7 whose value the callee can take for a pointer: those the encoding gives an argument of 8 bytes. All of
+ * them where it holds an aggregate or is unknown. The rest are what earlier code left there. */
+unsigned hao_sig_pointer_regs(const void *sig)
+{
+    const hsig *s = sig;
+    if (!s || !s->simple || s->va || s->ambiguous || s->unmarshalable) return 0xff;
+    unsigned m = 0, r = 0;
+    for (int k = 0; k < s->nargs && r < 8; k++) {
+        const htype *a = &s->args[k];
+        if (a->kind == 'f' || a->kind == 'd') continue;
+        if (a->kind != 'i' || a->ld || a->hfa) return 0xff;
+        if (a->size == 8) m |= 1u << r;
+        r++;
+    }
+    return m;
 }
 
 /* A message record's first message and every signature call ask, so a cached
@@ -1432,12 +1465,63 @@ static void sysv_encode_ret(hsig *s, hao_cb_frame *f, const uint8_t *ret, uint64
     }
 }
 
+static void general_callback(hao_cb_frame *f, hsig *s);
+void hao_note_native_block(uint64_t a);
+/* LOCAL ADDITION: hao_callback_with_sig for signatures of plain numbers and pointers (hsig.quick), nearly all blocks, delegate methods
+ * and comparators: the registers change places and that is all. The general code decodes each argument to memory, sizes a stack
+ * for it and places it again, in a frame of 8 KB. */
+__attribute__((noinline)) static void quick_callback(hao_cb_frame *f, const hsig *s)
+{
+    for (unsigned m = s->gblocks; m; m &= m - 1) {
+        uint64_t b = f->gpr[__builtin_ctz(m)];
+        if (b) hao_note_native_block(b);
+    }
+    hao_thread *t = hao_current();
+    hao_cpu saved = t->cpu;
+    hao_cpu *c = &t->cpu;
+    c->host_scratch[HAO_SCRATCH_IN_GUEST] = c->host_scratch[HAO_SCRATCH_HELPER] = 0;
+    for (unsigned k = 0; k < s->ngpr; k++) {
+        uint64_t v = f->gpr[k];
+        unsigned e = s->gext[k];
+        if (e) {
+            unsigned up = 64 - 8 * (e & 15);
+            v = e & 0x80 ? (uint64_t)((int64_t)(v << up) >> up) : v << up >> up;
+        }
+        c->x[k] = v;
+    }
+    for (unsigned k = 0; k < s->nfpr; k++) {
+        uint64_t v[2] = {0, 0};
+        memcpy(v, f->xmm[k], 8);
+        if (s->fsingle >> k & 1) v[0] &= 0xffffffffu;
+        memcpy(&c->v[k], v, 16);
+    }
+    c->x[31] = (saved.x[31] - 512 - 256) & ~15ull;
+    c->x[30] = HAO_RETURN_MAGIC;
+    c->pc = f->target;
+    t->callbacks++;
+    unsigned objc_enum_result = hao_objc_enum_args(c, f->target, true);
+    hao_run(t, &saved);
+    hao_objc_enum_result(c, objc_enum_result);
+    if (s->ret.kind == 'i') f->gpr[0] = c->x[0];
+    else if (s->ret.kind != 'v') {
+        memset(f->xmm[0], 0, 16);
+        memcpy(f->xmm[0], &c->v[0], s->ret.kind == 'f' ? 4 : 8);
+    }
+    t->cpu = saved;
+}
+
+
 void hao_note_native_block(uint64_t block);   /* blocks.c */
 
 /* called from hao_callback when the entry thunk carried a signature */
 void hao_callback_with_sig(hao_cb_frame *f, void *sigp)
 {
     hsig *s = sigp;
+    if (s->quick) { quick_callback(f, s); return; }
+    general_callback(f, s);
+}
+__attribute__((noinline)) static void general_callback(hao_cb_frame *f, hsig *s)
+{
     if (s->unmarshalable) {
         hao_refusal_log_init();
         hao_refusal_record("callback", s->encoding, "signature not marshalled (too many arguments, too large an "

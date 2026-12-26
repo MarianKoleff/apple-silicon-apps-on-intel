@@ -7,7 +7,9 @@
  * blob it indexes or the reserved image region, with 64-bit arithmetic that
  * cannot wrap, before anything is read, mapped or written. Any violation
  * rejects the whole image with a message naming the field. */
+#include "hao/runtime.h"
 #include "hao/macho.h"
+#include "hao/fat.h"
 #include "hao/identity.h"
 #include <errno.h>
 #include "hao/code.h"
@@ -73,8 +75,10 @@ bool hao_macho_choose_slice(int fd, uint64_t fsize, uint64_t *off, uint64_t *siz
     }
     if (magic != FAT_CIGAM && magic != FAT_CIGAM_64) { snprintf(why, whylen, "not a 64-bit Mach-O or fat file"); return false; }
     struct fat_header fh;
-    if (pread(fd, &fh, sizeof fh, 0) != sizeof fh) { snprintf(why, whylen, "short fat header"); return false; }
-    uint32_t n = be32(fh.nfat_arch);
+    uint8_t table[HAO_FAT_HIDDEN_LEN];
+    ssize_t have = pread(fd, table, sizeof table, 0);
+    if (have < (ssize_t)sizeof fh) { snprintf(why, whylen, "short fat header"); return false; }
+    uint32_t n = hao_fat_count(table, (uint64_t)have);   /* LOCAL FIX: a converted app's ARM part (hao/fat.h) */
     if (n == 0 || n > MAX_FAT_ARCHS) { snprintf(why, whylen, "fat header: %u architectures", n); return false; }
     uint64_t esz = magic == FAT_CIGAM_64 ? sizeof(struct fat_arch_64) : sizeof(struct fat_arch);
     if (!in_range(sizeof fh, (uint64_t)n * esz, fsize)) { snprintf(why, whylen, "fat arch table past end of file"); return false; }
@@ -241,16 +245,81 @@ uint64_t hao_image_section(hao_image *img, const char *seg, const char *sect, ui
     return 0;
 }
 
-bool hao_is_guest_function(uint64_t a)
+static bool listed_function(const hao_image *im, uint64_t a)
 {
-    hao_image *im = hao_image_for_code(a);
-    if (!im || !im->nfstarts) return false;
     size_t lo = 0, hi = im->nfstarts;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
         if (im->fstarts[mid] < a) lo = mid + 1; else hi = mid;
     }
     return lo < im->nfstarts && im->fstarts[lo] == a;
+}
+
+/* LOCAL ADDITION: libraries linked with -no_function_starts (Electron's is one: every Electron app). Without the list no function of the
+ * library was known as one, and each call macOS made to it went through a processor fault. What is asked instead must never take data
+ * for a function: a table in the code section, handed to memcpy, would be replaced by a thunk. So: a value from a register is a
+ * function when the instruction before it ends one (or is padding) and it begins as only functions do, by taking stack space (or with
+ * a landing pad); or when macOS has called it before, seen in the fault path (functions that need no stack, bsearch's comparators). */
+static uint64_t called[1024];               /* addresses; open addressing, never removed: an address that is no function start is none later either */
+static inline uint32_t called_at(uint64_t a) { return (uint32_t)((a * 0x9E3779B97F4A7C15ull) >> 54); }
+void hao_scan_forget(uint64_t a);           /* blocks.c */
+void hao_note_called(uint64_t a)
+{
+    const hao_image *im = hao_image_for_code(a);
+    if (!im || !im->fstarts_partial) return;
+    for (uint32_t k = 0, h = called_at(a); k < 8; k++) {
+        uint64_t *s = &called[(h + k) & 1023], old = __atomic_load_n(s, __ATOMIC_RELAXED);
+        if (old == a || (!old && (__atomic_compare_exchange_n(s, &old, a, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || old == a))) break;
+    }
+    hao_scan_forget(a);
+}
+static bool was_called(uint64_t a)
+{
+    for (uint32_t k = 0, h = called_at(a); k < 8; k++) {
+        uint64_t v = __atomic_load_n(&called[(h + k) & 1023], __ATOMIC_RELAXED);
+        if (v == a) return true;
+        if (!v) return false;
+    }
+    return false;
+}
+static bool in_instructions(const hao_image *im, uint64_t a, bool *first)
+{
+    for (int k = 0; k < im->nsects; k++) {
+        if (a - im->sects[k].addr >= im->sects[k].size) continue;
+        *first = a == im->sects[k].addr;
+        return (im->sects[k].flags & S_ATTR_PURE_INSTRUCTIONS) && im->sects[k].size - (a - im->sects[k].addr) >= 4;
+    }
+    return false;
+}
+static bool begins_function(const hao_image *im, uint64_t a)
+{
+    bool first;
+    if ((a & 3) || !in_instructions(im, a, &first)) return false;
+    uint32_t w = hao_code_read32(a);
+    if (!(w == 0xd503237f || w == 0xd503233f || w == 0xd503245f ||                 /* pacibsp, paciasp, bti c */
+          (w & 0xff8003ff) == 0xd10003ff ||                                        /* sub sp, sp, #n */
+          (w & 0xffc003e0) == 0xa98003e0 || (w & 0xffc003e0) == 0x6d8003e0 ||      /* stp x/d, x/d, [sp, #-n]! */
+          (w & 0xfff00fe0) == 0xf8100fe0)) return false;                           /* str x, [sp, #-n]! */
+    if (first) return true;
+    uint32_t b = hao_code_read32(a - 4);
+    return b == 0xd65f03c0 || (b & 0xfffffbff) == 0xd65f0bff ||                     /* ret, retaa/retab */
+           (b & 0x7c000000) == 0x14000000 || (b & 0xfffffc1f) == 0xd61f0000 ||     /* b, bl (to a function that does not return), br */
+           (b & 0xfffffc1f) == 0xd63f0000 || (b & 0xfefff800) == 0xd61f0800 ||     /* blr, braa/brab */
+           (b & 0xffe0001f) == 0xd4200000 || b == 0xd503201f || !b;                /* brk, nop, zeros */
+}
+
+bool hao_is_guest_function(uint64_t a)
+{
+    hao_image *im = hao_image_for_code(a);
+    if (!im) return false;
+    return listed_function(im, a) || (im->fstarts_partial && (was_called(a) || begins_function(im, a)));
+}
+
+bool hao_is_guest_callee(uint64_t a)
+{
+    hao_image *im = hao_image_for_code(a);
+    bool first;
+    return im && (listed_function(im, a) || (im->fstarts_partial && !(a & 3) && in_instructions(im, a, &first)));
 }
 
 uint64_t hao_image_extent(const hao_image *im, uint64_t a)
@@ -330,7 +399,7 @@ static bool ranges_maybe(const range_snap *s, uint64_t a)
 bool hao_guest_range_maybe(uint64_t a)
 {
     const range_snap *ranges = __atomic_load_n(&ranges_snap, __ATOMIC_ACQUIRE);
-    return ranges_envelope_maybe(ranges, a) && ranges_maybe(ranges, a);
+    return (ranges_envelope_maybe(ranges, a) && ranges_maybe(ranges, a)) || hao_gen_covers(a, 1);
 }
 
 /* Positive lookups must not walk every loaded framework either. Keep an
@@ -353,6 +422,7 @@ typedef struct {
     image_interval r[];
 } image_index;
 static image_index *image_index_snap;
+uint64_t hao_image_gen;             /* LOCAL: counts loads and unloads: what blocks.c remembers about addresses in images */
 
 static int image_interval_cmp(const void *a, const void *b)
 {
@@ -362,6 +432,7 @@ static int image_interval_cmp(const void *a, const void *b)
 
 static void image_index_publish(hao_image *head)
 {
+    __atomic_fetch_add(&hao_image_gen, 1, __ATOMIC_ACQ_REL);
     size_t count = 0;
     for (hao_image *im = head; im; im = hao_images_next(im)) {
         size_t add = 1 + (size_t)im->nseg + (size_t)im->ncode + (size_t)im->n_identity_ranges;
@@ -526,7 +597,124 @@ static inline unsigned code_hint_slot(void)
     return (unsigned)(((sp >> 19) * 0x9E3779B97F4A7C15ull) >> 60) & (CODE_HINTS - 1);
 }
 
+/* ---- LOCAL ADDITION: generated code. Each range the guest makes executable is a code-only image kept
+ * apart from hao_images (it has no header, imports or load order): the lookups by code address find it,
+ * nothing else does. Its code is read where the guest wrote it, and translations of it are dropped when
+ * the guest invalidates the instruction cache, protects the range executable again or unmaps it (jit.c
+ * hao_jit_drop). The list only grows and is walked without a lock; a cleared descriptor (ncode 0) is
+ * used again for a later range. Writers hold gen_lock. */
+static hao_image *gen_images;
+static uint64_t gen_lo = UINT64_MAX, gen_hi;   /* every range that ever was on it */
+static pthread_mutex_t gen_lock = PTHREAD_MUTEX_INITIALIZER;
+void hao_gen_fork_child(void) { gen_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER; }
+
+static hao_image *gen_find(uint64_t a)
+{
+    if (__builtin_expect(a >= __atomic_load_n(&gen_hi, __ATOMIC_ACQUIRE) || a < __atomic_load_n(&gen_lo, __ATOMIC_ACQUIRE), 1)) return NULL;
+    for (hao_image *im = __atomic_load_n(&gen_images, __ATOMIC_ACQUIRE); im; im = im->gen_next)
+        if (__atomic_load_n(&im->ncode, __ATOMIC_ACQUIRE) && a >= im->code_lo[0] && a < im->code_hi[0]) return im;
+    return NULL;
+}
+
+bool hao_gen_covers(uint64_t a, uint64_t n)
+{
+    if (a >= __atomic_load_n(&gen_hi, __ATOMIC_ACQUIRE) || a + n <= __atomic_load_n(&gen_lo, __ATOMIC_ACQUIRE)) return false;
+    for (hao_image *im = __atomic_load_n(&gen_images, __ATOMIC_ACQUIRE); im; im = im->gen_next)
+        if (__atomic_load_n(&im->ncode, __ATOMIC_ACQUIRE) && im->code_lo[0] < a + n && im->code_hi[0] > a) return true;
+    return false;
+}
+
+/* gen_lock held */
+static void gen_add(uint64_t lo, uint64_t hi)
+{
+    hao_image *im = gen_images;
+    while (im && im->ncode) im = im->gen_next;
+    bool fresh = !im;
+    if (fresh) {
+        im = hao_alloc_check(calloc(1, sizeof *im), "generated code range");
+        snprintf(im->path, sizeof im->path, "(generated code)");
+        im->fd = -1;
+        im->generated = true;
+        im->dsc = true;             /* no Mach-O header at base */
+        im->init_state = 2;
+        im->nseg = 1;
+    }
+    im->jit_slot = NULL;            /* blocks of an earlier range keep theirs */
+    im->jit_blocks = 0;
+    im->base = im->seg_lo[0] = im->code_lo[0] = lo;
+    im->seg_hi[0] = im->code_hi[0] = hi;
+    im->vmsize = hi - lo;
+    if (lo < gen_lo) __atomic_store_n(&gen_lo, lo, __ATOMIC_RELEASE);
+    if (hi > gen_hi) __atomic_store_n(&gen_hi, hi, __ATOMIC_RELEASE);
+    __atomic_store_n(&im->ncode, 1, __ATOMIC_RELEASE);
+    if (fresh) {
+        im->gen_next = gen_images;
+        __atomic_store_n(&gen_images, im, __ATOMIC_RELEASE);
+    }
+}
+
+static void gen_cut(uint64_t lo, uint64_t hi)
+{
+    for (hao_image *im = gen_images; im; im = im->gen_next) {
+        if (!im->ncode || im->code_lo[0] >= hi || im->code_hi[0] <= lo) continue;
+        uint64_t l = im->code_lo[0], h = im->code_hi[0];
+        __atomic_store_n(&im->ncode, 0, __ATOMIC_RELEASE);
+        hao_jit_drop(l, h, true);         /* the parts kept get another descriptor: translated again */
+        if (l < lo) gen_add(l, lo);
+        if (h > hi) gen_add(hi, h);
+    }
+}
+
+void hao_gen_set(uint64_t lo, uint64_t hi)
+{
+    hao_crit_enter();
+    pthread_mutex_lock(&gen_lock);
+    bool added = false;
+    for (uint64_t at = lo; at < hi;) {
+        hao_image *next = NULL;     /* the first range at or after `at` */
+        for (hao_image *im = gen_images; im; im = im->gen_next)
+            if (im->ncode && im->code_hi[0] > at && im->code_lo[0] < hi && (!next || im->code_lo[0] < next->code_lo[0])) next = im;
+        uint64_t end = next ? next->code_lo[0] : hi, after = next ? next->code_hi[0] : hi;
+        if (end > at) { gen_add(at, end); added = true; }
+        at = after;
+    }
+    hao_jit_drop(lo, hi, !added);
+    pthread_mutex_unlock(&gen_lock);
+    hao_crit_leave();
+    if (added) hao_ncache_invalidate();   /* guest code now, not a native target */
+}
+
+void hao_gen_clear(uint64_t lo, uint64_t hi)
+{
+    if (!hao_gen_covers(lo, hi - lo)) return;
+    hao_crit_enter();
+    pthread_mutex_lock(&gen_lock);
+    gen_cut(lo, hi);
+    pthread_mutex_unlock(&gen_lock);
+    hao_crit_leave();
+    hao_ncache_invalidate();
+}
+
+void hao_gen_changed(uint64_t a, uint64_t n)
+{
+    if (!n || a + n <= a || !hao_gen_covers(a, n)) return;
+    uint64_t at = a;                /* generated code from end to end? Often in several ranges, one after the other */
+    for (int k = 0; k < 16 && at < a + n; k++) {
+        const hao_image *im = gen_find(at);
+        if (!im) break;
+        at = im->code_hi[0];
+    }
+    hao_jit_drop(a, a + n, at >= a + n);
+}
+
+static hao_image *image_for_code_loaded(uint64_t a, bool hint);
 static hao_image *image_for_code(uint64_t a, bool hint)
+{
+    hao_image *im = image_for_code_loaded(a, hint);
+    return im ? im : gen_find(a);
+}
+
+static hao_image *image_for_code_loaded(uint64_t a, bool hint)
 {
     unsigned slot = code_hint_slot();
     hao_image *last = __atomic_load_n(&code_hint[slot].img, __ATOMIC_ACQUIRE);
@@ -926,10 +1114,12 @@ static int legacy_stream(hao_image *img, const uint8_t *data, uint32_t size, int
             }
             off += 8 + skip;
         }
-        /* Legacy rebase streams can end at the declared byte bound after
-         * the last action. A state opcode or zero-count action still needs
-         * a terminator; bind and lazy records keep their own DONE rules. */
-        if (mode == LEGACY_REBASE && p == end) done = true;
+        /* Legacy streams can end at the declared byte bound after the last
+         * action. A state opcode or zero-count action still needs a
+         * terminator. LOCAL FIX: bind streams too, not only rebase ones. The
+         * terminator is padding there: a stream that fills its 8 bytes has
+         * none, and Apple's loader takes it (OpenCV's libzmq). */
+        if (p == end) done = true;
     }
     if (size && !done) DERR("missing DONE opcode");
     return 0;
@@ -966,7 +1156,7 @@ static int apply_plan(hao_image *img, fixup_plan *plan, hao_resolver resolve, ch
             img->n_bind++;
         }
         memcpy((void *)(uintptr_t)write->location, &value, sizeof value);
-        if (write->import_index == SIZE_MAX && hao_is_guest_function(value)) note_fnslot(img, write->location);
+        if (write->import_index == SIZE_MAX && !img->fstarts_partial && hao_is_guest_function(value)) note_fnslot(img, write->location);
     }
     plan->writes_applied = true;
     img->n_auth += plan->auth_count;
@@ -1070,6 +1260,7 @@ void hao_image_register(hao_image *img)
  * theirs). With keep_range the region stays reserved, inaccessible: other
  * images may already hold pointers into it, which must fault rather than
  * reach whatever would be mapped there next. */
+void (*hao_ahead_start)(hao_image *), (*hao_ahead_stop)(hao_image *);     /* LOCAL: jit.c, when the program has a list */
 static void release_image(hao_image *img, bool keep_range)
 {
     /* Published translations and guest-PC entries survive for the process lifetime. */
@@ -1079,6 +1270,7 @@ static void release_image(hao_image *img, bool keep_range)
      * finds no code ranges and skips it; the struct stays */
     __atomic_store_n(&img->released, true, __ATOMIC_RELEASE);
     __atomic_store_n(&img->ncode, 0, __ATOMIC_RELEASE);
+    if (hao_ahead_stop) hao_ahead_stop(img);     /* LOCAL: threads that read its code */
     for (hao_image **pp = &hao_images; *pp; pp = &(*pp)->next)
         if (*pp == img) { __atomic_store_n(pp, img->next, __ATOMIC_RELEASE); listed = true; break; }
     if (listed) image_index_publish(hao_images_first());
@@ -1184,6 +1376,44 @@ int hao_macho_check_cmds(const uint8_t *cmds, uint32_t sizeofcmds, uint32_t ncmd
 #undef CMDERR
 }
 
+static int fstart_cmp(const void *x, const void *y)
+{
+    uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
+    return a < b ? -1 : a > b;
+}
+
+/* LOCAL FIX: an image without LC_FUNCTION_STARTS (Go's own linker writes none): its functions are the symbols
+ * in code of its LC_SYMTAB. Without a list no argument was recognised as a guest function, and a native
+ * function that calls one with SIGSEGV and SIGBUS blocked (Go starts its threads so) faults forever.
+ * A table that does not fit the file is ignored: the entry point alone is known then, as before. */
+static void function_starts_from_symbols(hao_image *img, const hao_slice *sl)
+{
+    const struct symtab_command *st = NULL;
+    const uint8_t *p = sl->cmds;
+    for (uint32_t k = 0; k < sl->ncmds; k++, p += ((const struct load_command *)(const void *)p)->cmdsize)
+        if (((const struct load_command *)(const void *)p)->cmd == LC_SYMTAB) st = (const void *)p;
+    if (!st || !st->nsyms || st->nsyms > MAX_FSTARTS || (uint64_t)st->symoff + st->nsyms * (uint64_t)sizeof(struct nlist_64) > sl->size) return;
+    uint64_t *v = malloc(((size_t)st->nsyms + 1) * sizeof *v);
+    if (!v) return;
+    size_t n = 0;
+    for (uint32_t k = 0; k < st->nsyms; k++) {
+        struct nlist_64 y;
+        memcpy(&y, sl->bytes + st->symoff + k * sizeof y, sizeof y);
+        if ((y.n_type & N_STAB) || (y.n_type & N_TYPE) != N_SECT || (y.n_value & 3)) continue;
+        uint64_t a = y.n_value + img->slide;
+        for (int c = 0; c < img->ncode; c++)
+            if (a >= img->code_lo[c] && a < img->code_hi[c]) { v[n++] = a; break; }
+    }
+    if (img->entry) v[n++] = img->entry;
+    qsort(v, n, sizeof *v, fstart_cmp);
+    size_t u = 0;
+    for (size_t k = 0; k < n; k++) if (!u || v[k] != v[u - 1]) v[u++] = v[k];
+    if (!u) { free(v); return; }
+    free(img->fstarts);
+    img->fstarts = v;
+    img->nfstarts = u;
+}
+
 static bool is_pagezero(const struct segment_command_64 *sg)
 {
     return sg->vmaddr == 0 && sg->initprot == 0 && sg->maxprot == 0 && sg->filesize == 0 &&
@@ -1268,6 +1498,21 @@ static void map_island_room(hao_image *img, uint64_t room, bool reserved)
     if (!island_reach((uint64_t)(uintptr_t)p, room, img->base, img->base + img->vmsize)) { munmap(p, room); return; }
     img->isl_lo = img->isl_next = (uint64_t)(uintptr_t)p;
     img->isl_hi = img->isl_lo + room;
+}
+
+/* LOCAL FIX: address space for an image whose lowest address is lo, at the same place within a 16 KiB page:
+ * arm64 code relies on what the linker aligned to its page size (__attribute__((aligned(16384))), a segment's
+ * start), and the x86_64 kernel only gives 4 KiB alignment. */
+static void *reserve_guest(uint64_t lo, uint64_t size)
+{
+    const uint64_t gp = 0x4000;
+    uint64_t len = (size + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+    uint8_t *p = mmap(NULL, len + gp, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return p;
+    uint64_t head = (lo - (uint64_t)(uintptr_t)p) & (gp - 1);
+    if (head) munmap(p, head);
+    munmap(p + head + len, gp - head);
+    return p + head;
 }
 
 /* Reserve [addr, addr+size) for a non-PIE image without replacing anything
@@ -1670,10 +1915,10 @@ static hao_image *load_image(const char *path, int fd, hao_resolver resolve, hao
     img->identity_ranges = calloc((size_t)nseg, sizeof *img->identity_ranges);
     if (!img->identity_ranges) ERR("%s: no memory for mapped segment ranges", path);
     uint64_t room = hao_island_reserve && swift && !map_only ? hao_island_room(fstarts_bound) : 0;
-    void *region = img->is_pie ? mmap(NULL, img->vmsize + room, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) : MAP_FAILED;
+    void *region = img->is_pie ? reserve_guest(lo, img->vmsize + room) : MAP_FAILED;
     if (region == MAP_FAILED && img->is_pie && room) {
         room = 0;
-        region = mmap(NULL, img->vmsize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        region = reserve_guest(lo, img->vmsize);
     }
     if (!img->is_pie) region = reserve_fixed(lo, img->vmsize);
     if (region == MAP_FAILED)
@@ -1915,6 +2160,8 @@ static hao_image *load_image(const char *path, int fd, hao_resolver resolve, hao
         }
         if (bad || !img->fstarts) ERR("%s: malformed LC_FUNCTION_STARTS", path);
     }
+    img->fstarts_partial = !img->nfstarts;
+    if (!img->nfstarts) function_starts_from_symbols(img, sl);
     if (img->entry && !img->nfstarts) {
         img->fstarts = malloc(8);
         if (!img->fstarts) ERR("%s: out of memory", path);
@@ -1937,6 +2184,7 @@ static hao_image *load_image(const char *path, int fd, hao_resolver resolve, hao
     hao_image_register(img);
     linked = true;
     if (mapped) { mapped(img, ctx); visible = true; }
+    if (!map_only && hao_ahead_start) hao_ahead_start(img);      /* LOCAL: its blocks, on other processors (ahead.inc) */
 
     if (!map_only && chained && plan_chained(img, chained, chained_size, &plan, segs, nseg, why, sizeof why) < 0)
         ERR("%s: %s", path, why);

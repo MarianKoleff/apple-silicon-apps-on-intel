@@ -30,9 +30,11 @@
  * native code to see, not evidence about the file: anyone can set it, and
  * stage 2 checks the file it opens itself (guest_sig.c).
  */
+#include <stdio.h>
 #include <crt_externs.h>
 #include <dlfcn.h>
 #include "../include/hao/identity.h"
+#include "../include/hao/fat.h"
 #include "../include/hao/execfd.h"
 #include <errno.h>
 #include <libkern/OSByteOrder.h>
@@ -240,7 +242,7 @@ static bool arm_slice(const uint8_t *h, uint64_t hlen, uint64_t fsize, uint64_t 
         return true;
     }
     if (magic != FAT_CIGAM && magic != FAT_CIGAM_64) return false;
-    uint32_t n = OSSwapBigToHostInt32(((const struct fat_header *)h)->nfat_arch);
+    uint32_t n = hao_fat_count(h, hlen);   /* LOCAL FIX: a converted app's ARM part (hao/fat.h) */
     uint64_t esz = magic == FAT_CIGAM_64 ? sizeof(struct fat_arch_64) : sizeof(struct fat_arch);
     if (n == 0 || n > 64 || !in_file(sizeof(struct fat_header), n * esz, hlen)) return false;
     int best = 0;
@@ -878,36 +880,51 @@ static void exec_env_done(char **v, size_t len)
     errno = e;
 }
 
-static int hao_execve(const char *path, char *const argv[], char *const envp[])
+#include "arm_program.h"
+
+static int hao_execve(const char *path, char *const *argv, char *const envp[])
 {
+    char *const *env = envp;
+    arm_exec ax;
+    path = (void *)(uintptr_t)arm_exec_prepare(&ax, path, &argv, &env);
     size_t len = 0;
-    char **v = hao_identity_exec_env2(path, argv, envp, &len);
-    if (v == MAP_FAILED) return -1;
-    int r = execve(path, argv, v ? v : envp);
+    char **v = hao_identity_exec_env2(path, argv, env, &len);
+    if (v == MAP_FAILED) { arm_exec_done(&ax); return -1; }
+    int r = execve(path, argv, v ? v : (char **)(uintptr_t)env);
     exec_env_done(v, len);
+    arm_exec_done(&ax);
     return r;
 }
 
 extern int __mac_execve(char *path, char **argv, char **envp, void *mac);
-static int hao_mac_execve(char *path, char **argv, char **envp, void *mac)
+static int hao_mac_execve(char *path, char **argv0, char **envp, void *mac)
 {
+    char *const *argv = argv0;
+    char *const *env = envp;
+    arm_exec ax;
+    path = (void *)(uintptr_t)arm_exec_prepare(&ax, path, &argv, &env);
     size_t len = 0;
-    char **v = hao_identity_exec_env2(path, argv, envp, &len);
-    if (v == MAP_FAILED) return -1;
-    int r = __mac_execve(path, argv, v ? v : envp, mac);
+    char **v = hao_identity_exec_env2(path, argv, env, &len);
+    if (v == MAP_FAILED) { arm_exec_done(&ax); return -1; }
+    int r = __mac_execve(path, (char **)(uintptr_t)argv, v ? v : (char **)(uintptr_t)env, mac);
     exec_env_done(v, len);
+    arm_exec_done(&ax);
     return r;
 }
 
 static int hao_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr,
-                           char *const argv[], char *const envp[])
+                           char *const *argv, char *const envp[])
 {
     int saved = errno;
     size_t len = 0;
-    char **v = hao_identity_exec_env2(path, argv, envp, &len);
-    if (v == MAP_FAILED) { int e = errno; errno = saved; return e; }
-    int r = posix_spawn(pid, path, fa, attr, argv, v ? v : envp);
+    char *const *env = envp;
+    arm_exec ax;
+    path = (void *)(uintptr_t)arm_exec_prepare(&ax, path, &argv, &env);
+    char **v = hao_identity_exec_env2(path, argv, env, &len);
+    if (v == MAP_FAILED) { int e = errno; arm_exec_done(&ax); errno = saved; return e; }
+    int r = posix_spawn(pid, path, fa, attr, argv, v ? v : (char **)(uintptr_t)env);
     exec_env_done(v, len);
+    arm_exec_done(&ax);
     return r;
 }
 
@@ -1242,11 +1259,14 @@ static const struct { const void *replacement, *original; } hao_interposers[] = 
  * them as the function they stand for (src/bridge.c). */
 const void *hao_oslog_original(const void *fn);   /* src/oslog.c */
 const void *hao_bundle_original(const void *fn);
+const void *hao_app_move_original(const void *fn);   /* LOCAL ADDITION: src/app_move.c */
 const void *hao_identity_original(const void *fn)
 {
     const void *o = hao_oslog_original(fn);
     if (o) return o;
     o = hao_bundle_original(fn);
+    if (o) return o;
+    o = hao_app_move_original(fn);
     if (o) return o;
     for (size_t i = 0; i < sizeof hao_interposers / sizeof *hao_interposers; i++)
         if (hao_interposers[i].replacement == fn) return hao_interposers[i].original;

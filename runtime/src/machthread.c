@@ -178,7 +178,7 @@ static void snapshot(hao_thread *g, bool self, const x86_thread_state64_t *xs, a
         uint64_t pc = c->pc, fl = c->flags;
         bool fh = false;
         if (!self && c->host_scratch[HAO_SCRATCH_IN_GUEST]) {
-            if (!hao_jit_locate(xs->__rip, &pc, &fh)) {
+            if (!hao_jit_locate(xs->__rip, &pc, &fh) && !hao_jit_stub_state(xs, &pc, &fh)) {
                 if (c->host_scratch[HAO_SCRATCH_HELPER]) pc = c->host_scratch[HAO_SCRATCH_HELPER];
             } else if (fh) fl = hao_flags_from_rflags(xs->__rflags);
         }
@@ -729,6 +729,7 @@ bool hao_machexc_raise(int sig, const siginfo_t *si, ucontext_t *uc, int fe)
 enum { MT_GET_STATE, MT_SET_STATE, MT_STACKADDR, MT_STACKSIZE, MT_TASK_SET, MT_TASK_GET, MT_TASK_SWAP, MT_THREAD_SET,
        MT_THREAD_GET, MT_THREAD_SWAP, MT_SUSPEND };
 
+extern int hao_guest_suspends;   /* jit.c */
 /* ---- thread_suspend by guest code
  *
  * A sampling profiler or crash reporter suspends another thread and then
@@ -745,7 +746,9 @@ static kern_return_t guest_suspend(thread_act_t th)
 {
     if (th == self_port()) return thread_suspend(th);
     for (unsigned k = 0;; k++) {
+        __atomic_add_fetch(&hao_guest_suspends, 1, __ATOMIC_SEQ_CST);   /* LOCAL: jit.c gen_busy keeps out of the way */
         kern_return_t kr = thread_suspend(th);
+        __atomic_sub_fetch(&hao_guest_suspends, 1, __ATOMIC_SEQ_CST);
         if (kr != KERN_SUCCESS) return kr;
         hao_thread *g = reg_find(th);
         if (!g || !__atomic_load_n(&g->crit, __ATOMIC_ACQUIRE)) return KERN_SUCCESS;

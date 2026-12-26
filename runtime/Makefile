@@ -67,7 +67,7 @@ ifdef VALUE_PROFILE
 REPRO     += -DHAO_VALUE_PROFILE
 endif
 WARN      := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
-CFLAGS    := $(ARCH) -std=gnu11 -O2 -g -ffp-contract=off $(WARN) -Iinclude -Isrc -mcx16 $(REPRO)
+CFLAGS    := $(ARCH) -std=gnu11 -O2 -g -ffp-contract=off $(WARN) -Iinclude -Isrc -mcx16 $(REPRO) $(HAO_MEASURE)
 # Optional flags for Swift test fixtures that invoke compiler plugins/macros.
 # Leave empty for normal builds; constrained test runners can opt out of the
 # plugin sandbox explicitly with SWIFT_FRONTEND_FLAGS='-Xfrontend -disable-sandbox'.
@@ -93,11 +93,11 @@ CORE := src/a64_interp.c src/a64_simd.c src/a64_fp.c src/sysreg.c src/x86_emit.c
         src/native_callback.c src/swmd.c src/swmd_provider.c src/swmd_graph.c
 CORE_O := $(patsubst src/%.c,$(B)/%.o,$(CORE))
 
-RT := src/ffi_bridge.c src/spawn_pref.c src/companions.c src/bridge.c src/macho.c src/nullmoth_exports.c src/code.c src/libval.c src/dsc.c src/commpage.c src/runtime.c src/interpose.c src/varsniff.c src/vafmt.c src/syscall.c src/signals.c src/objc.c src/regvar.c src/abi.c src/blocks.c src/fnslots.c src/swiftmeta.c src/swiftobjects.c src/callbacks.c src/gss.c src/cxxstr.c src/thunks.c src/libm.c src/vecsig.c src/swift.c src/swiftcc.c src/jit.c src/trust.c src/idlist.c src/guest_sig.c src/main.c src/unwind.c
+RT := src/ffi_bridge.c src/spawn_pref.c src/companions.c src/bridge.c src/macho.c src/nullmoth_exports.c src/code.c src/libval.c src/parallel.c src/dsc.c src/commpage.c src/runtime.c src/interpose.c src/varsniff.c src/sysimage.c src/videoquality.c src/app_update.c src/vafmt.c src/syscall.c src/signals.c src/objc.c src/regvar.c src/abi.c src/blocks.c src/fnslots.c src/swiftmeta.c src/swiftobjects.c src/callbacks.c src/gss.c src/cxxstr.c src/thunks.c src/libm.c src/vecsig.c src/swift.c src/swiftcc.c src/jit.c src/trust.c src/idlist.c src/guest_sig.c src/main.c src/unwind.c
 RT += src/swiftresult.c src/swiftvalue.c src/swiftschema.c src/swiftcall.c
 RT += src/async_contract.c src/valist_builder.c
 RT += src/metacount.c src/leaf.c src/swmd_runtime.c src/swmd_admit.c src/swmd_ready.c src/swmd_class.c src/swmd_region.c src/swmd_pack.c
-RT += src/aot_mapped_vm.c src/ioreg.c src/ids.c src/aot_use.c src/hostcpu.c src/defs.c src/machthread.c src/apilayout.c
+RT += src/aot_mapped_vm.c src/ioreg.c src/ids.c src/aot_use.c src/hostcpu.c src/pagesize.c src/defs.c src/machthread.c src/apilayout.c
 RT += src/swiftvalue/Recipe.c src/swiftvalue/Enum.c src/swiftvalue/Common.c src/swiftvalue/Aggregate.c
 RT += src/swiftvalue/NativeLeaf.c src/swiftvalue/Tables.c src/swiftvalue/Facts.c
 RT_O := $(patsubst src/%.c,$(B)/%.o,$(RT)) $(B)/bridge_x86_64.o
@@ -112,7 +112,7 @@ FRONT_LD := -Wl,-rpath,@executable_path -Wl,-rpath,$(HAO_LIBDIR)
 FRONT_CFLAGS := $(ARCH) -O2 $(WARN)
 
 .PHONY: image-scan all test check test-guest oracle unit aot forktest jitlocktest bridgetest async-contract-test fuzz fuzz-smoke catalog-gate
-all: $(B)/libhaocore.a $(B)/libhao.dylib $(B)/hao $(B)/hao-stub $(B)/front/stub.o $(B)/libhao_codeid.a $(B)/libhao_swift_compat.dylib
+all: $(B)/libhaocore.a $(B)/libhao.dylib $(B)/hao $(B)/hao-stub $(B)/front/stub.o $(B)/libhao_codeid.a $(B)/libhao_swift_compat.dylib $(B)/libhao_shell.dylib
 
 $(MIN_STAMP):
 	@mkdir -p $(B)
@@ -125,8 +125,12 @@ $(B)/bridge_x86_64.o: src/bridge_x86_64.S $(MIN_STAMP)
 # Linked by hao and hao-stub (not inserted): its __interpose tuples apply
 # process-wide and the main executable stays dyld image 0 (src/process_identity.c).
 # src/oslog.c: guest os_log/os_signpost records composed in process (it says why).
-$(B)/libhao_identity.dylib: src/process_identity.c src/oslog.c src/native_bundle_identity.c include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
-	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_identity.dylib -o $@ src/process_identity.c src/oslog.c src/native_bundle_identity.c -lobjc -Wl,-U,_hao_cli_routed_start_version
+# LOCAL ADDITION: loaded into our copies of Apple's shells (src/shell_exec.c); not in any app
+$(B)/libhao_shell.dylib: src/shell_exec.c src/arm_program.h $(MIN_STAMP)
+	$(CC) $(FRONT_CFLAGS) -dynamiclib -install_name @rpath/libhao_shell.dylib -o $@ src/shell_exec.c
+
+$(B)/libhao_identity.dylib: src/process_identity.c src/arm_program.h src/oslog.c src/native_bundle_identity.c src/app_move.c include/hao/app_move.h include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
+	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_identity.dylib -o $@ src/process_identity.c src/oslog.c src/native_bundle_identity.c src/app_move.c -lobjc -Wl,-U,_hao_cli_routed_start_version
 	codesign -s - -f $@
 
 # Swift overlays are optional at runtime: do not link this into libhao or the
@@ -295,15 +299,15 @@ $(B)/test_abi_layout: tests/abi/test_layout.m src/abi.c $(wildcard include/hao/*
 
 # Unit test of the validating Mach-O loader (src/macho.c), under ASan, on
 # corrupted copies of the fuzz seeds.
-$(B)/test_macho: tests/loader/test_macho.c src/macho.c src/code.c src/libval.c include/hao/macho.h include/hao/code.h $(MIN_STAMP)
+$(B)/test_macho: tests/loader/test_macho.c src/macho.c src/code.c src/libval.c src/parallel.c include/hao/macho.h include/hao/code.h $(MIN_STAMP)
 	@mkdir -p $(B)
-	$(CC) $(ARCH) -std=gnu11 -O1 -g -Iinclude -fsanitize=address -fno-omit-frame-pointer $(REPRO) -o $@ tests/loader/test_macho.c src/macho.c src/code.c src/libval.c && codesign -s - -f $@
+	$(CC) $(ARCH) -std=gnu11 -O1 -g -Iinclude -fsanitize=address -fno-omit-frame-pointer $(REPRO) -o $@ tests/loader/test_macho.c src/macho.c src/code.c src/libval.c src/parallel.c && codesign -s - -f $@
 
 # hao_images lookups on reader threads while loads, unloads and failed loads
 # change the list (ASan).
-$(B)/test_images: tests/loader/test_images.c src/macho.c src/code.c src/libval.c include/hao/macho.h include/hao/code.h $(MIN_STAMP)
+$(B)/test_images: tests/loader/test_images.c src/macho.c src/code.c src/libval.c src/parallel.c include/hao/macho.h include/hao/code.h $(MIN_STAMP)
 	@mkdir -p $(B)
-	$(CC) $(ARCH) -std=gnu11 -O1 -g -Iinclude -fsanitize=address -fno-omit-frame-pointer $(REPRO) -o $@ tests/loader/test_images.c src/macho.c src/code.c src/libval.c && codesign -s - -f $@
+	$(CC) $(ARCH) -std=gnu11 -O1 -g -Iinclude -fsanitize=address -fno-omit-frame-pointer $(REPRO) -o $@ tests/loader/test_images.c src/macho.c src/code.c src/libval.c src/parallel.c && codesign -s - -f $@
 
 # The carried-section reader of libhao_identity (src/process_identity.c), under
 # ASan, on crafted guest files.
@@ -511,11 +515,11 @@ FUZZ_TIME   ?= 20
 $(B)/fuzz/driver.o: tests/fuzz/driver.c $(MIN_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(FUZZ_CFLAGS) -c $< -o $@
-$(B)/fuzz/fuzz_macho: tests/fuzz/fuzz_macho.c src/macho.c src/code.c src/libval.c include/hao/macho.h include/hao/code.h $(B)/fuzz/driver.o
-	$(CC) $(FUZZ_CFLAGS) $(FUZZ_COV) -o $@ tests/fuzz/fuzz_macho.c src/macho.c src/code.c src/libval.c $(B)/fuzz/driver.o && codesign -s - -f $@
+$(B)/fuzz/fuzz_macho: tests/fuzz/fuzz_macho.c src/macho.c src/code.c src/libval.c src/parallel.c include/hao/macho.h include/hao/code.h $(B)/fuzz/driver.o
+	$(CC) $(FUZZ_CFLAGS) $(FUZZ_COV) -o $@ tests/fuzz/fuzz_macho.c src/macho.c src/code.c src/libval.c src/parallel.c $(B)/fuzz/driver.o && codesign -s - -f $@
 $(B)/fuzz/fuzz_typeenc: tests/fuzz/fuzz_typeenc.c src/abi.c $(wildcard include/hao/*.h) $(B)/fuzz/driver.o
 	$(CC) $(FUZZ_CFLAGS) $(FUZZ_COV) -fsanitize=undefined -fno-sanitize-recover=all -Wno-unused-function -o $@ tests/fuzz/fuzz_typeenc.c $(B)/fuzz/driver.o && codesign -s - -f $@
-$(B)/fuzz/fuzz_codesig: tests/fuzz/fuzz_codesig.c src/libval.c $(wildcard include/hao/*.h) $(B)/fuzz/driver.o
+$(B)/fuzz/fuzz_codesig: tests/fuzz/fuzz_codesig.c src/libval.c src/parallel.c $(wildcard include/hao/*.h) $(B)/fuzz/driver.o
 	$(CC) $(FUZZ_CFLAGS) $(FUZZ_COV) -fsanitize=undefined -fno-sanitize-recover=all -Wno-unused-function -o $@ tests/fuzz/fuzz_codesig.c $(B)/fuzz/driver.o && codesign -s - -f $@
 $(B)/fuzz/fuzz_ifunit: tests/fuzz/fuzz_ifunit.c src/ifunit.c src/aot_policy.c src/cpufeat.c include/hao/bridge.h include/hao/aot.h $(B)/fuzz/driver.o
 	$(CC) $(FUZZ_CFLAGS) $(FUZZ_COV) -fsanitize=undefined -fno-sanitize-recover=all -o $@ tests/fuzz/fuzz_ifunit.c src/ifunit.c src/aot_policy.c src/cpufeat.c $(B)/fuzz/driver.o && codesign -s - -f $@

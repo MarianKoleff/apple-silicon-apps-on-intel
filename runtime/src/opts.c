@@ -2,6 +2,8 @@
  * hao — parse the switch snapshot (hao/opts.h). Pure: no runtime globals,
  * so tests/aot/opts_test.c links it from libhaocore.a.
  */
+#include <limits.h>
+#include <dlfcn.h>
 #include "hao/opts.h"
 #include "hao/aot.h"
 #include "hao/cpufeat.h"
@@ -46,6 +48,7 @@ static const struct { const char *name; size_t off; int boot; } knobs[] = {
     {"no_fixup_thunks", offsetof(hao_opts_t, no_fixup_thunks), BOOT_DEV},
     {"no_struct_thunks", offsetof(hao_opts_t, no_struct_thunks), BOOT_DEV},
     {"aot_learn", offsetof(hao_opts_t, aot_learn), BOOT_NO},
+    {"no_ahead", offsetof(hao_opts_t, no_ahead), BOOT_NO},
     {"no_jit_memory", offsetof(hao_opts_t, no_jit_memory), BOOT_NO},
     {"bridge_check", offsetof(hao_opts_t, bridge_check), BOOT_DEV},
     {"bridge_abort", offsetof(hao_opts_t, bridge_abort), BOOT_NO},
@@ -187,6 +190,18 @@ void hao_opts_parse(hao_opts_t *o, char **envp, const char *flags, const char *b
     }
     if ((v = env_get(o, envp, "HAO_CACHE", tier))) snprintf(o->cache, sizeof o->cache, "%s", v);
     if ((v = env_get(o, envp, "HAO_GUEST_ROOT", tier))) snprintf(o->guest_root, sizeof o->guest_root, "%s", v);
+    if (!o->guest_root[0]) {
+        /* LOCAL ADDITION (Hao App Converter): a "guest-root" beside the bundled libhao names the arm64e cache's
+         * root, so a converted app finds it however it is started, also after it was moved out of its wrapper. */
+        Dl_info di;
+        const char *slash;
+        char at[PATH_MAX];
+        if (dladdr((void *)(uintptr_t)&env_get, &di) && di.dli_fname && (slash = strrchr(di.dli_fname, '/')) &&
+            snprintf(at, sizeof at, "%.*s/guest-root", (int)(slash - di.dli_fname), di.dli_fname) < (int)sizeof at) {
+            char real[PATH_MAX];
+            if (realpath(at, real)) snprintf(o->guest_root, sizeof o->guest_root, "%s", real);
+        }
+    }
     if ((v = env_get(o, envp, "HAO_IF_DIR", tier))) snprintf(o->if_dir, sizeof o->if_dir, "%s", v);
     if ((v = env_get(o, envp, "HAO_DEFS_DIR", tier))) snprintf(o->defs_dir, sizeof o->defs_dir, "%s", v);
     if ((v = env_get(o, envp, "HAO_OBJC_ENUM_HIDE", tier))) snprintf(o->objc_enum_hide, sizeof o->objc_enum_hide, "%s", v);

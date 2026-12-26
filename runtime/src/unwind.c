@@ -781,8 +781,22 @@ extern const struct mach_header *dyld_image_header_containing_address(const void
 
 static const struct mach_header *_Atomic bt_own[3];
 
+extern const void *_dyld_get_shared_cache_range(size_t *length);   /* libdyld (dyld_priv.h) */
+static uint64_t bt_text[3][2];
 static bool bt_hao_owned(uint64_t pc)
 {
+    /* LOCAL ADDITION: a system library's frame, most of them, is never hao's: no search of the image list. */
+    static _Atomic uint64_t cache_lo, cache_hi;
+    if (!cache_hi) {
+        size_t n = 0;
+        uint64_t lo = (uint64_t)(uintptr_t)_dyld_get_shared_cache_range(&n);
+        cache_lo = lo;
+        cache_hi = lo ? lo + n : 1;
+    }
+    if (pc >= cache_lo && pc < cache_hi) return false;
+    /* LOCAL: nor are hao's own frames looked up: the text of its images */
+    for (int k = 0; k < 3; k++) if (__atomic_load_n(&bt_text[k][1], __ATOMIC_ACQUIRE) && pc >= bt_text[k][0] && pc < bt_text[k][1]) return true;
+    if (hao_in_code_cache(pc)) return true;          /* nor translated code, which no image holds */
     /* Only ownership is needed here. dladdr also searches the symbol table,
      * which is expensive for every native frame in a guest backtrace. */
     const struct mach_header *h = dyld_image_header_containing_address((const void *)(uintptr_t)pc);
@@ -798,6 +812,16 @@ static bool bt_hao_owned(uint64_t pc)
         for (uint32_t k = 1, n = _dyld_image_count(); k < n; k++) {
             const char *nm = _dyld_get_image_name(k), *b = nm ? strrchr(nm, '/') : NULL;
             if (b && !strcmp(b, "/libhao_identity.dylib")) { bt_own[2] = _dyld_get_image_header(k); break; }
+        }
+        for (int k = 0; k < 3; k++) {
+            const struct mach_header_64 *mh = k ? (const void *)bt_own[k] : (const void *)_dyld_get_image_header(0);
+            const uint8_t *lc = mh ? (const uint8_t *)(mh + 1) : NULL;
+            for (uint32_t i = 0; lc && i < mh->ncmds; i++, lc += ((const struct load_command *)(const void *)lc)->cmdsize) {
+                const struct segment_command_64 *sg = (const void *)lc;
+                if (sg->cmd != LC_SEGMENT_64 || strncmp(sg->segname, "__TEXT", 16)) continue;
+                bt_text[k][0] = (uint64_t)(uintptr_t)mh;
+                __atomic_store_n(&bt_text[k][1], (uint64_t)(uintptr_t)mh + sg->vmsize, __ATOMIC_RELEASE);
+            }
         }
         bt_own[0] = _dyld_get_image_header(0);
     }

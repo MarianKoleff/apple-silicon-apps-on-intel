@@ -441,7 +441,18 @@ static __attribute__((noinline)) void sig_resume(ucontext_t *uc, int path, int g
 
 /* Resume ctx's state in user space (never returns), or return when it must
  * go back through the kernel (the caller returns to _sigtramp). */
-void hao_sig_resume(void *ctx, int path) { sig_resume(ctx, path, 0, NULL); }
+void hao_sig_resume(void *ctx, int path)
+{
+    /* LOCAL: a signal waits for the start of a guest instruction (hao_signal_step) and came while this fault was
+     * handled: the stepping goes on in the code the fault interrupted. The kernel's return sets the flag for it. */
+    hao_thread *t = hao_current_peek();
+    ucontext_t *uc = ctx;
+    if (t && t->sig_step && uc->uc_mcontext->__ss.__rip != res_sigtramp) {
+        uc->uc_mcontext->__ss.__rflags |= 0x100;
+        return;
+    }
+    sig_resume(ctx, path, 0, NULL);
+}
 
 /* Resuming in user space keeps the mask the kernel set for the handler, which
  * is the interrupted code's only while on_fault is what the kernel delivers
@@ -562,6 +573,7 @@ static void set_default(int sig)
 }
 
 static bool synchronous(int sig, const siginfo_t *si);
+static uint32_t moves_pc;   /* the signals whose guest handler has moved pc */
 
 /* Run guest handler h for sig on thread t, which the signal interrupted in
  * the state described by the native context nuc. */
@@ -581,7 +593,8 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
     int8_t xhost[32];
     bool located = false, at_start = false;
     memset(xhost, -1, sizeof xhost);
-    if (in_guest && !(located = hao_jit_locate_regs(hs->__rip, &pc, &flags_in_host, xhost, &at_start))) {
+    if (in_guest && !(located = hao_jit_locate_regs(hs->__rip, &pc, &flags_in_host, xhost, &at_start)) &&
+        !hao_jit_stub_state(hs, &pc, &flags_in_host)) {
         if (c->host_scratch[HAO_SCRATCH_HELPER]) pc = c->host_scratch[HAO_SCRATCH_HELPER];
     }
     uint64_t fl_image = flags_in_host ? rflags_to_image(hs->__rflags) : c->flags;
@@ -650,12 +663,32 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
     t->sig_depth = sig_depth;
     *c = saved;
 
+    if (m->ss.pc != orig.ss.pc && !synchronous(sig, si)) __atomic_fetch_or(&moves_pc, 1u << sig, __ATOMIC_RELAXED);
+    /* LOCAL FIX: a new pc that cannot be taken (native code runs, or the guest stands inside an instruction): the
+     * registers that belong to it are not taken either */
+    if (m->ss.pc != orig.ss.pc && !guest_brk && !synchronous(sig, si) && !(in_guest && at_start && t->seg)) {
+        if (hao_verbose) fprintf(stderr, "hao: signal %d handler moved pc outside guest execution; ignored\n", sig);
+        if (memcmp(&fr->uc.uc_sigmask, &orig_mask, sizeof orig_mask)) nuc->uc_sigmask = fr->uc.uc_sigmask;
+        if (t->seg) t->sig_again |= 1u << sig;
+        return;
+    }
     /* write back what the handler changed */
     for (int k = 0; k < 29; k++) if (m->ss.x[k] != orig.ss.x[k]) c->x[k] = m->ss.x[k];
     if (m->ss.fp != orig.ss.fp) c->x[29] = m->ss.fp;
     if (m->ss.lr != orig.ss.lr) c->x[30] = m->ss.lr;
     if (m->ss.sp != orig.ss.sp) c->x[31] = m->ss.sp;
     for (int k = 0; k < 32; k++) if (m->ns.v[k] != orig.ns.v[k]) memcpy(&c->v[k], &m->ns.v[k], 16);
+    if (memcmp(m->ns.v, orig.ns.v, sizeof m->ns.v) && located) {    /* LOCAL: translated code may have them in xmm registers */
+        hao_vregs_at at;
+        if (hao_jit_locate_vregs(hs->__rip, &at))
+            for (int s = 0; s < 16; s++) {
+                char *to = (char *)&nuc->uc_mcontext->__fs.__fpu_xmm0 + s * sizeof(_STRUCT_XMM_REG);
+                for (int k = 0; k < 32; k++) if ((at.full[s] >> k & 1) && m->ns.v[k] != orig.ns.v[k]) memcpy(to, &c->v[k], 16);
+                if (at.low[s] < 0) continue;
+                memset(to, 0, 16);
+                memcpy(to, &c->v[at.low[s] & 31], at.low[s] & 32 ? 8 : 4);
+            }
+    }
     if (m->ns.fpsr != orig.ns.fpsr) c->fpsr = m->ns.fpsr;
     if (m->ns.fpcr != orig.ns.fpcr) c->fpcr = m->ns.fpcr;
     if (memcmp(&fr->uc.uc_sigmask, &orig_mask, sizeof orig_mask)) nuc->uc_sigmask = fr->uc.uc_sigmask;
@@ -668,7 +701,7 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
      * registers too: each holds at most one guest register (jit.c rc_copy),
      * so every change has its own place. */
     bool edited = memcmp(m->ss.x, orig.ss.x, sizeof m->ss.x) || m->ss.fp != orig.ss.fp || m->ss.lr != orig.ss.lr ||
-                  m->ss.sp != orig.ss.sp;
+                  m->ss.sp != orig.ss.sp || (at_start && memcmp(m->ns.v, orig.ns.v, sizeof m->ns.v));
     if (!moved && edited && located && t->seg) {
         if (synchronous(sig, si) || at_start) moved = true;   /* to m->ss.pc, the located pc */
         else {
@@ -704,7 +737,10 @@ static void deliver(hao_thread *t, int sig, uint64_t h, int flags, const siginfo
         c->host_scratch[HAO_SCRATCH_IN_GUEST] = c->host_scratch[HAO_SCRATCH_HELPER] = 0;
         t->in_fault_handler = 0;
         if (t->sig_nest > 0) t->sig_nest--;   /* tramp's or hao_signal_forward's, which never see this return */
+        uint32_t due = t->sig_step;   /* others that waited for a step of the code that is left now */
+        t->sig_step = 0;              /* before the mask opens: what comes then starts its own */
         pthread_sigmask(SIG_SETMASK, &nuc->uc_sigmask, NULL);
+        if (due) hao_signal_redeliver(t, due);
         errno = *err;
         _longjmp(t->seg->jb, 1);   /* the interrupted segment's hao_run (runtime.c) */
     }
@@ -727,9 +763,123 @@ static bool synchronous(int sig, const siginfo_t *si)
     }
 }
 
+/* LOCAL FIX: an asynchronous signal whose handler moves pc (Go preempts a goroutine so: it pushes the
+ * interrupted pc and a call) must stand between two guest instructions. Inside one, the rest of it was lost and
+ * all of it ran again when the guest came back to that pc (a prologue's `str x30, [sp, #-N]!` moved sp twice);
+ * between two blocks, in the dispatcher, the new pc was ignored and the new sp kept. So such a signal waits while
+ * the processor single-steps to the start of the next guest instruction or into a native call, where the guest
+ * sees a pc outside its program, as natively. Handlers that ask for the context
+ * (SA_SIGINFO) always get this: the first diversion cannot be tried and dropped, for the handler has then written
+ * below sp already, where a half-done `str x0, [sp, #-16]!` had just stored. Any other handler that moves pc at a wrong
+ * place has that dropped whole, and gets the signal once more after stepping. */
+#define X86_TF 0x100ull
+enum { SIG_STEPS_MAX = 20000 };
+static void tramp(int sig, siginfo_t *info, void *ctx);
+
+static uint64_t st_steps, st_stepped, st_step_lost, st_step_max;
+
+/* SIGTRAP's handler in a process whose guest has none: ours, or what was there before (default, or hao's report) */
+static struct sigaction trap_was;
+static void step_trap(int sig, siginfo_t *info, void *ctx)
+{
+    (void)info;
+    SAVED_ERRNO(e);
+    if (!hao_signal_step(sig, ctx)) { hao_sys_sigaction(sig, &trap_was, NULL); pthread_kill(pthread_self(), sig); }
+    errno = e;
+}
+bool hao_signal_trap_is_ours(const struct sigaction *a) { return a->sa_sigaction == step_trap; }
+
+/* The code a signal interrupted. Two signals that come at once are stacked by the kernel: the later handler's context
+ * stands at _sigtramp's entry, about to run the earlier one, whose context is in r8. Stepping there would step the
+ * handler (the step trap's own, without end). */
+static ucontext_t *interrupted(ucontext_t *uc)
+{
+    while (res_sigtramp && uc->uc_mcontext->__ss.__rip == res_sigtramp && uc->uc_mcontext->__ss.__r8)
+        uc = (ucontext_t *)(uintptr_t)uc->uc_mcontext->__ss.__r8;
+    return uc;
+}
+
+/* SIGTRAP's handler, ours or the guest's, runs with asynchronous signals blocked: one that interrupted it would have
+ * the handler itself stepped */
+static void block_async_in(sigset_t *m)
+{
+    static const int sync_sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGEMT, SIGSYS};
+    sigfillset(m);
+    for (size_t k = 0; k < sizeof sync_sigs / sizeof *sync_sigs; k++) sigdelset(m, sync_sigs[k]);
+}
+
+/* Can this thread be single-stepped: SIGTRAP is open, and its handler is one that knows (hao_signal_step)? */
+static bool step_ready(const ucontext_t *uc)
+{
+    struct sigaction k;
+    if (sigismember(&uc->uc_sigmask, SIGTRAP) || hao_sys_sigaction(SIGTRAP, NULL, &k) < 0) return false;
+    if (k.sa_sigaction == tramp || k.sa_sigaction == step_trap) return true;
+    if (k.sa_handler != SIG_DFL && k.sa_sigaction != hao_abort_entry) return false;
+    trap_was = k;
+    memset(&k, 0, sizeof k);
+    k.sa_sigaction = step_trap;
+    k.sa_flags = SA_SIGINFO | SA_NODEFER;
+    block_async_in(&k.sa_mask);
+    return hao_sys_sigaction(SIGTRAP, &k, NULL) == 0;
+}
+static bool step_start(hao_thread *t, int sig, const siginfo_t *si, ucontext_t *uc)
+{
+    if (!step_ready(uc)) return false;
+    t->sig_info[sig] = *si;
+    if (!t->sig_step) { t->sig_steps = 0; __atomic_fetch_add(&st_stepped, 1, __ATOMIC_RELAXED); }
+    t->sig_step |= 1u << sig;
+    uc->uc_mcontext->__ss.__rflags |= X86_TF;
+    return true;
+}
+
+static bool between_instructions(hao_thread *t, const ucontext_t *uc)
+{
+    const hao_cpu *c = &t->cpu;
+    if (!t->seg) return true;
+    if (!c->host_scratch[HAO_SCRATCH_IN_GUEST]) return !hao_image_for_code_peek(c->pc);
+    uint64_t pc;
+    bool flags_in_host, at_start = false;
+    int8_t xhost[32];
+    return hao_jit_locate_regs(uc->uc_mcontext->__ss.__rip, &pc, &flags_in_host, xhost, &at_start) && at_start;
+}
+
+/* The single-step trap: true if it was ours. */
+bool hao_signal_step(int sig, ucontext_t *uc)
+{
+    hao_thread *t = hao_current_peek();
+    if (sig != SIGTRAP || !t || !t->sig_step || uc->uc_mcontext->__es.__trapno != 1) return false;
+    if (interrupted(uc) != uc) return true;   /* another handler runs first; the stepped code still has TF */
+    _STRUCT_X86_THREAD_STATE64 *hs = &uc->uc_mcontext->__ss;
+    __atomic_fetch_add(&st_steps, 1, __ATOMIC_RELAXED);
+    if (t->sig_steps + 1 > st_step_max) st_step_max = t->sig_steps + 1;
+    if (hao_crit_depth() > 0) {   /* hao_crit_leave raises them again */
+        hs->__rflags &= ~X86_TF;
+        __atomic_fetch_or(&t->sig_pending, t->sig_step, __ATOMIC_RELEASE);
+        t->sig_step = 0;
+        return true;
+    }
+    bool there = between_instructions(t, uc);
+    if (!there && ++t->sig_steps < SIG_STEPS_MAX) {
+        hs->__rflags |= X86_TF;
+        return true;
+    }
+    /* raised blocked: the kernel delivers them when this handler returns, in the state it returns to */
+    hs->__rflags &= ~X86_TF;
+    uint32_t due = t->sig_step;
+    t->sig_step = 0;
+    if (!there) { t->sig_nostep |= due; __atomic_fetch_add(&st_step_lost, 1, __ATOMIC_RELAXED); }
+    sigset_t m;
+    sigemptyset(&m);
+    for (int s = 1; s < NSIG; s++) if (due & (1u << s)) sigaddset(&m, s);
+    pthread_sigmask(SIG_BLOCK, &m, NULL);
+    hao_signal_redeliver(t, due);
+    return true;
+}
+
 static void tramp(int sig, siginfo_t *info, void *ctx)
 {
     SAVED_ERRNO(e);
+    if (sig == SIGTRAP && hao_signal_step(sig, ctx)) return;
     uint32_t bit = 1u << sig;
     hao_fault_act_note(HAO_ACT_TRAMP, sig, ld_gsig(sig)->handler, ((ucontext_t *)ctx)->uc_mcontext->__ss.__rip, ctx, 0);
     if (hao_crit_depth() > 0) {
@@ -777,10 +927,23 @@ static void tramp(int sig, siginfo_t *info, void *ctx)
         pthread_kill(pthread_self(), sig);
         return;
     }
+    bool nostep = t->sig_nostep & bit;
+    t->sig_nostep &= ~bit;
+    ucontext_t *in = interrupted(ctx);
+    if (!nostep && ((fl & SA_SIGINFO) || (__atomic_load_n(&moves_pc, __ATOMIC_RELAXED) & bit)) && !synchronous(sig, info) &&
+        (in != ctx || !between_instructions(t, ctx)) && step_start(t, sig, &si, in)) return;
+    if (t->sig_step & bit) {   /* one that was waiting is this one, as the kernel merges them */
+        t->sig_step &= ~bit;
+        if (!t->sig_step) in->uc_mcontext->__ss.__rflags &= ~X86_TF;
+    }
     t->sig_nest++;
     deliver(t, sig, h, fl, &si, ctx, &e);
     sync_mask_from(t, ctx);   /* what __sigreturn restores (the handler may have edited it) */
     t->sig_nest--;
+    if (t->sig_again & bit) {
+        t->sig_again &= ~bit;
+        if (!nostep) (void)step_start(t, sig, &si, ctx);
+    }
 }
 
 void hao_signals_stats(void)
@@ -789,6 +952,9 @@ void hao_signals_stats(void)
         fprintf(stderr, "hao-signals: delivered=%llu deferred=%llu pc_moved=%llu native_fault_installs=%llu\n",
                 (unsigned long long)st_delivered, (unsigned long long)st_deferred, (unsigned long long)st_moved,
                 (unsigned long long)hao_sig_native_installs);
+    if (st_stepped)
+        fprintf(stderr, "hao-signals: moved to an instruction's start=%llu steps=%llu longest=%llu not reached=%llu\n",
+                (unsigned long long)st_stepped, (unsigned long long)st_steps, (unsigned long long)st_step_max, (unsigned long long)st_step_lost);
 }
 
 /* hao's own threads (the periodic NX and bridge reports) take no
@@ -1039,6 +1205,7 @@ static int do_sigaction(int sig, const struct sigaction *act, struct sigaction *
             cur.sa_handler = (void (*)(int))(uintptr_t)g0->handler;
             cur.sa_flags = (cur.sa_flags & ~(SA_SIGINFO | SA_ONSTACK)) | (gf & (SA_SIGINFO | SA_ONSTACK));
         }
+        if (cur.sa_sigaction == step_trap) cur = trap_was;   /* the guest has none: SIG_DFL */
         if (act) {
             uint64_t h = (uint64_t)(uintptr_t)act->sa_handler;
             struct sigaction na = *act;
@@ -1051,6 +1218,7 @@ static int do_sigaction(int sig, const struct sigaction *act, struct sigaction *
                 /* the guest's sigaltstack is emulated on the guest side;
                  * the trampoline itself runs on the thread's native stack */
                 na.sa_flags = (act->sa_flags | SA_SIGINFO) & ~SA_ONSTACK;
+                if (sig == SIGTRAP) block_async_in(&na.sa_mask);
             }
             if (hao_sys_sigaction(sig, &na, NULL) < 0) {
                 st_gsig(sig, was->handler, was->flags, was->mask);
@@ -1216,6 +1384,12 @@ bool hao_probe_addr_ok(uint64_t a)
     return !(a >= main_stack_lo && a < main_stack_hi);
 }
 
+void hao_main_stack_window(uint64_t *lo, uint64_t *size)      /* LOCAL: 0, 0: not known */
+{
+    bool known = main_stack_bounds();
+    *lo = known ? main_stack_lo : 0;
+    *size = known ? main_stack_hi - main_stack_lo : 0;
+}
 bool hao_in_main_stack_window(uint64_t a)
 {
     return main_stack_bounds() && a >= main_stack_lo && a < main_stack_hi;

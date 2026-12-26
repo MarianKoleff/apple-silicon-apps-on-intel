@@ -55,6 +55,38 @@ static inline xmem xm(int base, int32_t disp) { xmem m = { base, XNONE, 1, disp 
 static inline xmem xmi(int base, int index, int scale, int32_t disp)
 { xmem m = { base, index, scale, disp }; return m; }
 
+/*
+ * LOCAL: renaming of the xmm registers. A translator reads guest V registers from hao_cpu into xmm0.., computes, and stores the
+ * result, so each instruction waited for the store of the one before it. With a xren the xmm numbers the encoders are given are
+ * names: which processor register has one is decided here, and a register that has the same value as a V register in memory (every
+ * store goes on being made: memory is always right) or a constant is remembered, so it need not be loaded again. A copy costs
+ * nothing until one of the two is changed; that change then goes to another register (VEX forms).
+ * Jumps: from the first one an instruction makes to the start of the next (xren_next), names stay where they are, and where a jump
+ * arrives only what has been true since the first is still taken for true. A place that is jumped back to is made with x_label, and
+ * x_back before the jump makes true again what was there. The same is done at the end of a way around the ordinary one that calls
+ * the interpreter (jmp over it, call, x_patch32 of the jmp): the ordinary way must not lose what it knows to one hardly taken.
+ */
+typedef struct { size_t at; uint32_t full[16]; uint64_t cval[16]; uint8_t ckind[16]; } xren_facts;
+typedef struct xren {
+    int8_t map[16];             /* the register of each name, or -1 */
+    uint32_t full[16];          /* the V registers whose 128 bits in memory a register has */
+    uint64_t cval[16];          /* or the constant: in the low half (ckind 1) or in both (2) */
+    uint8_t ckind[16];
+    uint32_t used[16], tick;
+    bool frozen;                /* behind a jump of this instruction */
+    uint32_t kfull[16];         /* full and ckind as they have been all the time since then */
+    uint8_t kkind[16];
+    size_t froze_at;
+    xren_facts label[4], away[3];       /* at each x_label, and at each jmp */
+    int nlabel, naway;
+    size_t back;                /* 1 + the label x_back was called for, until the jump is made */
+    bool called;                /* a call since the last jmp, and the registers written since that */
+    uint32_t wrote;
+    int32_t v0;                 /* V0 is at [rbx + v0] */
+    struct xren *note;          /* hao_jit_locate_vregs: this, as of offset note_at */
+    size_t note_at;
+} xren;
+
 typedef struct {
     uint8_t *start;
     uint8_t *p;
@@ -62,9 +94,21 @@ typedef struct {
     bool overflow;  /* the buffer ran out */
     bool bad;       /* contract violation or displacement out of range (see top) */
     bool count;     /* advance p over [start, end) as if emitting, write nothing */
+    xren *ren;      /* LOCAL: or NULL: xmm numbers are the processor's */
 } xbuf;
 
 void xb_init(xbuf *b, void *mem, size_t size);
+void xren_init(xbuf *b, xren *r, int32_t v0);
+void xren_next(xbuf *b, uint32_t live);             /* the next instruction: only these names still have a value */
+void xren_forget(xbuf *b);                          /* no register has a known value (memory changed, or a call) */
+void xren_freeze(xbuf *b);                          /* as a jump does, before it: where nothing may come between two instructions */
+void xren_trim(xbuf *b, uint32_t live);             /* ... but those of these names */
+void xren_place(xbuf *b, const int8_t map[16]);     /* names are here, with nothing known; frozen */
+bool xren_const(xbuf *b, int x, uint64_t v, bool both);     /* x = a constant some register has; false: none */
+void xren_is_const(xbuf *b, int x, uint64_t v, bool both);
+size_t x_label(xbuf *b, bool constants);            /* xb_len, for a place that is jumped back to; constants: rax is free there, and every
+                                                     * name that has what a V register has still has that at each jump back (no loop) */
+void x_back(xbuf *b, size_t label);                 /* before the jump to one */
 /* A buffer that only measures: every encoder and patch computes what it would
  * write at `at` (RIP and branch displacements included) and writes nothing,
  * so the memory there may be live code or not writable. */
@@ -172,6 +216,7 @@ size_t x_jrcxz8(xbuf *b);            /* jrcxz rel8: jump if rcx == 0, flags unto
 void x_mfence(xbuf *b);
 void x_stmxcsr(xbuf *b, xmem m);     /* MXCSR to m32 (EFLAGS untouched) */
 void x_ldmxcsr(xbuf *b, xmem m);     /* MXCSR from m32 */
+void x_vex_rrr(xbuf *b, int pp, uint8_t op, int dst, int a, int s);   /* LOCAL: VEX.128.0F: dst = a op s; pp 0 none, 1 66, 2 F3, 3 F2 */
 void x_vzeroupper(xbuf *b);          /* VEX: only where AVX state is enabled */
 void x_fnstcw(xbuf *b, xmem m);      /* x87 control word to m16 */
 void x_fldcw(xbuf *b, xmem m);       /* x87 control word from m16 */
@@ -200,7 +245,13 @@ void x_sse_shift_ri(xbuf *b, uint8_t op, int digit, int xmm, uint8_t imm);
  * its translation profile (hao/cpufeat.h). Other emitted forms are in the
  * x86-64-v2 profile; none is VEX-encoded. */
 void x_sse38_rr(xbuf *b, uint8_t op, int dst, int src);
+void x_pextrq(xbuf *b, int r, int xmm);      /* LOCAL: r = the upper half of xmm */
+void x_pinsrq(xbuf *b, int xmm, int r);      /* LOCAL: the upper half of xmm = r */
 void x_sse3a_rri(xbuf *b, uint8_t op, int dst, int src, uint8_t imm);
+/* LOCAL: FMA3, xmm registers, form 231: dst = +-(a * b) +- dst (VEX.128.66.0F38, W = double).
+ * op B8/B9 madd, BA/BB msub, BC/BD nmadd, BE/BF nmsub (packed/scalar). Needs HAO_CPU_FMA. */
+void x_vex38_rrr(xbuf *b, uint8_t op, int dst, int a, int s);   /* LOCAL: VEX.128.66.0F38.W0: dst = a op s */
+void x_fma231(xbuf *b, uint8_t op, int w, int dst, int a, int s);
 
 /* Inverse condition. */
 static inline int xcc_not(int cc) { return cc ^ 1; }

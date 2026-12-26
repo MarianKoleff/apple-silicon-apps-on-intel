@@ -118,6 +118,7 @@ struct hao_image {
     uint32_t func_starts_size;
     uint64_t *fstarts;          /* sorted absolute function start addresses */
     size_t nfstarts;
+    bool fstarts_partial;       /* no LC_FUNCTION_STARTS: fstarts holds only what the symbols name (macho.c hao_is_guest_function) */
     uint64_t *fnslots;          /* chained-fixup rebase slots whose target is a guest function start */
     size_t nfnslots, capfnslots;
     void *jit_slot;             /* code-cache word holding `base` for PIC code */
@@ -125,11 +126,14 @@ struct hao_image {
     uint64_t aot_size, aot_cpu; /* its size and the CPU profile it was translated under (hao/aot.h cpu_profile) */
     void *aot_mapped;           /* initialized runtime image pinned with its immutable mapped-code descriptor */
     void *aot_lazy;             /* its lazy install record (jit.c aot_lazy), or NULL when installed whole */
+    bool ahead_busy;            /* LOCAL: threads make its blocks (ahead.inc) */
     uint8_t aot_state;          /* what hao_aot_load found (HAO_AOT_STATE_*, hao/aot.h): AOT use records */
     uint64_t jit_blocks;        /* blocks of this image the JIT translated (jit.c emit_block, atomic) */
     /* executable memory for the image's Swift metadata island entries (swiftmeta.c), mapped right after the
      * image when it was reserved (hao_island_reserve): [isl_lo, isl_hi), bump-allocated from isl_next */
     uint64_t isl_lo, isl_hi, isl_next;
+    bool generated;             /* LOCAL: memory the guest made executable itself (macho.c hao_gen_set) */
+    struct hao_image *gen_next; /* its list */
     bool released;              /* taken off hao_images (read atomically by the lookups) */
     /* runtime.c guest_swift_symbol: the image's Swift-mangled defined symbols' addresses, sorted, made at
      * the first callback into it (mmap; published with a compare-and-swap, never freed) */
@@ -348,6 +352,7 @@ typedef struct {
 } hao_imgsig;
 typedef int (*hao_imgsig_fn)(const hao_slice *sl, const char *path, const char *team, hao_imgsig *out, char *why, size_t n);
 bool hao_spawn_signed_slice(const char *path, int cpu, uint32_t subtype, const uint8_t cdhash[20]);
+void hao_codesig_intel_first(int fd);   /* before the ARM part of a file is registered with macOS */
 int hao_guest_sig_image(const hao_slice *sl, const char *path, const char *team, hao_imgsig *out, char *why, size_t n);
 /* The runtime hands libval.c the signer check (guest_sig.c), and whether to
  * establish signers in user space even where the kernel could
@@ -417,12 +422,24 @@ uint64_t hao_image_section(hao_image *img, const char *seg, const char *sect, ui
 
 /* Is `a` exactly the entry point of a guest function? */
 bool hao_is_guest_function(uint64_t a);
+bool hao_is_guest_callee(uint64_t a);       /* the same for a pointer whose place says that it is a function (a block's invoke, a callback field) */
+void hao_note_called(uint64_t a);           /* macOS called the app's code at a (the fault path; async-signal-safe) */
 
 /* Find the guest image containing a code address (NULL if none). Lock-free:
  * any thread, also in a signal handler, while another thread loads. */
 hao_image *hao_image_for_code(uint64_t addr);
 /* The same without updating the lookup hint: writes nothing (hao_jit_locate) */
 hao_image *hao_image_for_code_peek(uint64_t addr);
+/* LOCAL ADDITION: arm64 code the guest generates (a JIT, a loader of its own). [lo, hi) became executable:
+ * hao_gen_set makes it translatable, or drops the translations of what it held; hao_gen_clear: it is gone;
+ * hao_gen_changed: the guest invalidated the instruction cache for it. hao_gen_covers: any of it is such. */
+void hao_gen_set(uint64_t lo, uint64_t hi);
+void hao_gen_clear(uint64_t lo, uint64_t hi);
+void hao_gen_changed(uint64_t a, uint64_t n);
+bool hao_gen_covers(uint64_t a, uint64_t n);
+void hao_gen_fork_child(void);
+void hao_jit_drop(uint64_t lo, uint64_t hi, bool known);   /* jit.c: forget the translations of [lo, hi); known: all of it was generated code before */
+extern uint64_t hao_image_gen;
 hao_image *hao_image_for_addr(uint64_t addr);
 /* the closest LC_SYMTAB symbol at or below addr (dladdr's dli_sname, without its underscore) */
 bool hao_image_closest_symbol(const hao_image *im, uint64_t addr, const char **name, uint64_t *sym_addr);

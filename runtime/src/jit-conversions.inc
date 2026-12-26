@@ -94,7 +94,7 @@ static bool t_tail_conversion(tctx *t, uint32_t i, uint64_t pc)
     }
     x_stmxcsr(&t->b, MXCSR_SLOT);
     x_mov_ri(&t->b, R8, n);
-    size_t loop = xb_len(&t->b);
+    size_t loop = x_label(&t->b, false);
     if (kind != FROM_INT) {
         /* Exponent zero with nonzero fraction, or all ones: decline. */
         x_sse_rr(&t->b, 0x66, 0x7E, es == 8, 8, RAX);
@@ -190,7 +190,7 @@ static bool t_tail_conversion(tctx *t, uint32_t i, uint64_t pc)
     if (n > 1) {
         x_sse_shift_ri(&t->b, 0x73, 3, 8, es);
         x_alu_ri(&t->b, XSUB, 1, R8, 1);
-        size_t again = x_jcc32(&t->b, XCC_NE); x_patch32(&t->b, again, loop);
+        x_back(&t->b, loop); size_t again = x_jcc32(&t->b, XCC_NE); x_patch32(&t->b, again, loop);
     }
     if (n * result_bytes != 16) x_sse_shift_ri(&t->b, 0x73, 3, 11, 16 - n * result_bytes);
     if ((kind == FORMAT && out == 2) || (kind == FROM_INT && es == 2)) {

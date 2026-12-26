@@ -29,6 +29,7 @@
  * The answer is kept per address (the code does not change: guest text is
  * immutable once mapped and hao_jit's translations are never flushed).
  */
+#include "hao/macho.h"
 #include "hao/runtime.h"
 #include "hao/gmap.h"
 #include "hao/code.h"
@@ -171,6 +172,7 @@ static bool analyze(uint64_t pc)
 
 bool hao_leaf_ok(uint64_t pc)
 {
+    if (hao_gen_covers(pc, 1)) return false;   /* LOCAL: generated code changes; the verdict is kept for good */
     const uint64_t *e = hao_gmap_get1(&verdicts, pc);
     if (e) return e[1] == 1;
     bool ok = analyze(pc);

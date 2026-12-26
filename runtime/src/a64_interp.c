@@ -28,6 +28,7 @@
  * ones hao makes, come back unchanged. PACGA computes a real MAC natively;
  * hao's is a deterministic stand-in (the oracle skips PACGA).
  */
+#include "hao/macho.h"
 #include "hao/cpu.h"
 #include "hao/a64_imm.h"
 #include "hao/code.h"
@@ -288,6 +289,8 @@ static int sysinsn(hao_cpu *c, uint32_t i)
     }
     if (op0 == 1) {  /* SYS / SYSL: DC, IC, AT, TLBI */
         if (L) return HAO_EXIT_UNDEF;
+        if (op1 == 3 && crn == 7 && crm == 5 && op2 == 1)          /* LOCAL: IC IVAU: new code in this line */
+            hao_gen_changed(hao_tbi(rx(c, rt)) & ~63ull, 64);
         if (op1 == 3 && crn == 7 && crm == 4 && op2 == 1) {        /* DC ZVA: 64-byte blocks */
             uint64_t a = rx(c, rt) & ~63ull;
             memset((void *)(uintptr_t)hao_tbi(a), 0, 64);

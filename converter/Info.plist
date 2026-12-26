@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>local.apple-silicon-apps.converter</string>
+	<key>CFBundleExecutable</key><string>Converter</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>Mac app</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>com.apple.application-bundle</string></array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key><string>File with a Mac app in it</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>public.zip-archive</string><string>com.apple.disk-image</string></array>
+		</dict>
+	</array>
+	<key>NSDesktopFolderUsageDescription</key><string>To read an app you picked there, or to save the converted app when the Applications folder is not allowed.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>To read an app you picked there.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>To read an app you picked there.</string>
+	<key>NSRemovableVolumesUsageDescription</key><string>To read an app you picked there.</string>
+</dict>
+</plist>

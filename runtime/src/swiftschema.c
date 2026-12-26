@@ -2,6 +2,7 @@
  * the value adapter's admission rules. Inactive enum payloads are included.
  * No value bytes, user strings, object fields, or case discriminators are read.
  * ABI sources: Swift Metadata.h/ReflectionRecords.h and ReflectionMirror.cpp. */
+#include "hao/sysimage.h"
 #include "hao/swiftschema.h"
 #include "hao/macho.h"
 #include <dlfcn.h>

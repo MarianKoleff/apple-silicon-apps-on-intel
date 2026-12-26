@@ -9,6 +9,7 @@ void xb_init(xbuf *b, void *mem, size_t size)
     b->overflow = false;
     b->bad = false;
     b->count = false;
+    b->ren = NULL;
 }
 void xb_init_count(xbuf *b, const void *at, size_t size)
 {
@@ -113,6 +114,375 @@ static void enc_rm(xbuf *b, int pfx, int w, int force, const uint8_t *op, int n,
 #define OP1(x) (const uint8_t[]){x}, 1
 #define OP2(x, y) (const uint8_t[]){x, y}, 2
 
+/* ------------------------------------------------- LOCAL: renaming of xmm registers (hao/x86.h) */
+
+static void ren_note(xbuf *b)
+{
+    xren *r = b->ren;
+    if (r->note && xb_len(b) <= r->note_at) { xren *n = r->note; *n = *r; n->note = NULL; }
+}
+static void ren_kill(xren *r, int p) { r->wrote |= 1u << p; r->full[p] = r->kfull[p] = 0; r->ckind[p] = r->kkind[p] = 0; }
+void xren_init(xbuf *b, xren *r, int32_t v0)
+{
+    xren *note = r->note;
+    size_t at = r->note_at;
+    memset(r, 0, sizeof *r);
+    memset(r->map, -1, sizeof r->map);
+    r->v0 = v0; r->note = note; r->note_at = at;
+    b->ren = r;
+    ren_note(b);
+}
+void xren_next(xbuf *b, uint32_t live)
+{
+    xren *r = b->ren;
+    if (!r) return;
+    for (int v = 0; v < 16; v++) if (!(live >> v & 1)) r->map[v] = -1;
+    r->frozen = false;
+    r->nlabel = r->naway = 0;
+    r->back = 0;
+    ren_note(b);
+}
+void xren_forget(xbuf *b)
+{
+    if (!b->ren) return;
+    for (int p = 0; p < 16; p++) ren_kill(b->ren, p);
+    ren_note(b);
+}
+void xren_trim(xbuf *b, uint32_t live)
+{
+    xren *r = b->ren;
+    if (!r) return;
+    uint32_t keep = 0;
+    for (int v = 0; v < 16; v++) if ((live >> v & 1) && r->map[v] >= 0) keep |= 1u << r->map[v];
+    for (int p = 0; p < 16; p++) if (!(keep >> p & 1)) ren_kill(r, p); else r->ckind[p] = r->kkind[p] = 0;
+    ren_note(b);
+}
+void xren_place(xbuf *b, const int8_t map[16])
+{
+    xren *r = b->ren;
+    if (!r) return;
+    memcpy(r->map, map, 16);
+    r->frozen = true;
+    r->froze_at = xb_len(b);
+    xren_forget(b);
+}
+/* a register no name has: rather one with nothing known, else what was known longest ago is forgotten */
+static int ren_alloc(xbuf *b, uint32_t avoid)
+{
+    xren *r = b->ren;
+    int best = -1;
+    for (int v = 0; v < 16; v++) if (r->map[v] >= 0) avoid |= 1u << r->map[v];
+    for (int p = 0; p < 16; p++) {
+        if (avoid >> p & 1) continue;
+        if (!r->full[p] && !r->ckind[p]) { best = p; break; }
+        if (best < 0 || r->used[p] < r->used[best]) best = p;
+    }
+    if (best < 0) { bad(b); return 0; }
+    ren_kill(r, best);
+    r->used[best] = ++r->tick;
+    ren_note(b);
+    return best;
+}
+static bool ren_alone(const xren *r, int v)
+{
+    for (int w = 0; w < 16; w++) if (w != v && r->map[w] == r->map[v]) return false;
+    return true;
+}
+/* the register to read name v from */
+static int ren_rd(xbuf *b, int v)
+{
+    xren *r = b->ren;
+    if (!r || !okreg(b, v)) return v;
+    if (r->map[v] < 0) r->map[v] = (int8_t)ren_alloc(b, 0);
+    r->used[r->map[v]] = ++r->tick;
+    return r->map[v];
+}
+/* the register for a new value of name v, made from register src (or -1) */
+static int ren_wr(xbuf *b, int v, int src)
+{
+    xren *r = b->ren;
+    if (!r || !okreg(b, v)) return v;
+    int p = r->map[v];
+    if (p >= 0 && (r->frozen || (ren_alone(r, v) && !r->full[p] && !r->ckind[p]))) ren_kill(r, p);
+    else r->map[v] = (int8_t)(p = ren_alloc(b, src >= 0 ? 1u << src : 0));
+    r->used[p] = ++r->tick;
+    ren_note(b);
+    return p;
+}
+static void enc_vex(xbuf *b, int map, int pp, int w, uint8_t op, int reg, int v, int rm)
+{
+    if (!okreg(b, reg) || !okreg(b, v) || !okreg(b, rm)) return;
+    if (map == 1 && !w && rm < 8) {
+        xb_u8(b, 0xC5);
+        xb_u8(b, (uint8_t)((reg < 8) << 7 | (~v & 15) << 3 | pp));
+    } else {
+        xb_u8(b, 0xC4);
+        xb_u8(b, (uint8_t)((reg < 8) << 7 | 1 << 6 | (rm < 8) << 5 | map));
+        xb_u8(b, (uint8_t)((w != 0) << 7 | (~v & 15) << 3 | pp));
+    }
+    xb_u8(b, op);
+    xb_u8(b, (uint8_t)(0xC0 | (reg & 7) << 3 | (rm & 7)));
+}
+static void ren_move(xbuf *b, int to, int from) { if (to != from) enc_rr(b, P_66, 0, 0, OP2(0x0F, 0x6F), to, from); }     /* movdqa */
+/* before a jump: each name has a register of its own from here on */
+void xren_freeze(xbuf *b)
+{
+    xren *r = b->ren;
+    if (!r || r->frozen) return;
+    for (int v = 1; v < 16; v++)
+        for (int w = 0; w < v && r->map[v] >= 0; w++) if (r->map[w] == r->map[v]) {
+            int q = ren_alloc(b, 0);
+            ren_move(b, q, r->map[v]);
+            r->map[v] = (int8_t)q;
+            break;
+        }
+    r->frozen = true;
+    r->froze_at = xb_len(b);
+    memcpy(r->kfull, r->full, sizeof r->full);
+    memcpy(r->kkind, r->ckind, sizeof r->ckind);
+    ren_note(b);
+}
+/* a jump whose field is at offset `at` arrives here */
+static void ren_join(xbuf *b, size_t at)
+{
+    xren *r = b->ren;
+    if (!r) return;
+    if (!r->frozen || at < r->froze_at) { xren_forget(b); return; }
+    for (int p = 0; p < 16; p++) { r->full[p] &= r->kfull[p]; if (!r->kkind[p]) r->ckind[p] = 0; }
+    ren_note(b);
+}
+static void ren_facts(xbuf *b, xren_facts *f, bool constants)
+{
+    xren *r = b->ren;
+    f->at = xb_len(b);
+    for (int p = 0; p < 16; p++) {
+        f->full[p] = r->full[p] & -r->full[p];                    /* one: the others may change on the way */
+        f->ckind[p] = constants && !f->full[p] ? r->ckind[p] : 0;
+        f->cval[p] = r->cval[p];
+    }
+}
+/* make f true again; at most `most` registers, those used last. Changes rax if f has constants, never EFLAGS */
+static void ren_restore(xbuf *b, xren_facts *f, int most, uint32_t skip)
+{
+    xren *r = b->ren;
+    uint32_t todo = 0;
+    for (int p = 0; p < 16; p++) {
+        if ((skip >> p & 1) && (f->full[p] || f->ckind[p])) f->full[p] = 0, f->ckind[p] = 0;
+        if (f->full[p] ? !(r->full[p] & f->full[p]) : f->ckind[p] && !(r->ckind[p] == f->ckind[p] && r->cval[p] == f->cval[p])) todo |= 1u << p;
+    }
+    while (__builtin_popcount(todo) > most) {
+        int old = -1;
+        for (int p = 0; p < 16; p++) if ((todo >> p & 1) && (old < 0 || r->used[p] < r->used[old])) old = p;
+        todo &= ~(1u << old);
+        f->full[old] = 0; f->ckind[old] = 0;
+    }
+    for (int p = 0; p < 16; p++) if (todo >> p & 1) {
+        ren_kill(r, p);
+        if (f->full[p]) {
+            enc_rm(b, P_F3, 0, 0, OP2(0x0F, 0x6F), p, xm(RBX, r->v0 + 16 * __builtin_ctz(f->full[p])));
+            r->full[p] = f->full[p];
+        } else {
+            x_mov_ri(b, RAX, f->cval[p]);
+            enc_rr(b, P_66, 1, 0, OP2(0x0F, 0x6E), p, RAX);
+            if (f->ckind[p] == 2) enc_rr(b, P_66, 0, 0, OP2(0x0F, 0x6C), p, p);
+            r->ckind[p] = f->ckind[p]; r->cval[p] = f->cval[p];
+        }
+        ren_note(b);
+    }
+}
+size_t x_label(xbuf *b, bool constants)
+{
+    xren *r = b->ren;
+    if (r) {
+        xren_freeze(b);
+        if (r->nlabel == 4) { bad(b); return xb_len(b); }
+        xren_facts *f = &r->label[r->nlabel++];
+        ren_facts(b, f, constants);
+        if (!constants) for (int v = 0; v < 16; v++) if (r->map[v] >= 0) f->full[r->map[v]] = 0;     /* a loop goes on computing in it */
+        memcpy(r->full, f->full, sizeof r->full);
+        memcpy(r->ckind, f->ckind, sizeof r->ckind);
+        ren_note(b);
+    }
+    return xb_len(b);
+}
+static xren_facts *ren_label(xren *r, size_t target)
+{
+    for (int k = 0; k < r->nlabel; k++) if (r->label[k].at == target) return &r->label[k];
+    return NULL;
+}
+void x_back(xbuf *b, size_t label)
+{
+    if (!b->ren) return;
+    xren_facts *f = ren_label(b->ren, label), g;
+    if (!f) { bad(b); return; }
+    g = *f;
+    ren_restore(b, &g, 16, 0);
+    b->ren->back = label + 1;
+}
+/* only right behind x_back */
+static bool ren_backward(xbuf *b, size_t target)
+{
+    xren *r = b->ren;
+    if (!r) return true;
+    bool ok = r->back == target + 1;
+    r->back = 0;
+    return ok || bad(b);
+}
+/* A jmp whose field is at `at` arrives here, behind code that made a call: what was known at the jmp is made true here too, and the
+ * jmp then goes behind that. The new place, or 0: not one of these. */
+static size_t ren_rejoin(xbuf *b, size_t at)
+{
+    xren *r = b->ren;
+    if (!r || !r->called || !r->frozen) return 0;
+    for (int k = 0; k < r->naway; k++) if (r->away[k].at == at) {
+        xren_facts *f = &r->away[k];
+        ren_restore(b, f, 8, r->wrote);
+        memcpy(r->full, f->full, sizeof r->full);
+        memcpy(r->ckind, f->ckind, sizeof r->ckind);
+        memcpy(r->cval, f->cval, sizeof r->cval);
+        memset(r->kfull, 0, sizeof r->kfull);
+        memset(r->kkind, 0, sizeof r->kkind);
+        ren_note(b);
+        return xb_len(b);
+    }
+    return 0;
+}
+static void ren_call(xbuf *b)
+{
+    xren_forget(b);
+    if (b->ren) { b->ren->called = true; b->ren->wrote = 0; }
+}
+/* the number of the V register m is all of, or -1 */
+static int ren_vreg(const xbuf *b, xmem m)
+{
+    int32_t off = m.disp - (b->ren ? b->ren->v0 : 0);
+    return b->ren && m.base == RBX && m.index == XNONE && off >= 0 && off < 512 && !(off & 15) ? off >> 4 : -1;
+}
+/* size bytes at m were written */
+static void ren_stored(xbuf *b, xmem m, int size)
+{
+    xren *r = b->ren;
+    if (!r || m.base != RBX) return;
+    if (m.index != XNONE) { xren_forget(b); return; }
+    int32_t off = m.disp - r->v0;
+    if (off + size <= 0 || off >= 512) return;
+    uint32_t gone = (off >= 0 ? 1u << (off >> 4) : 0) | (off + size - 1 < 512 ? 1u << ((off + size - 1) >> 4) : 0);
+    for (int p = 0; p < 16; p++) { r->full[p] &= ~gone; r->kfull[p] &= ~gone; }
+    ren_note(b);
+}
+static int ren_find(const xren *r, int vreg)
+{
+    if (vreg >= 0) for (int p = 0; p < 16; p++) if (r->full[p] >> vreg & 1) return p;
+    return -1;
+}
+/* name v = register p, which stays as it is */
+static void ren_same(xbuf *b, int v, int p)
+{
+    xren *r = b->ren;
+    if (!okreg(b, v)) return;
+    r->used[p] = ++r->tick;
+    if (!r->frozen) r->map[v] = (int8_t)p;
+    else if (r->map[v] != p) ren_move(b, ren_wr(b, v, p), p);
+    ren_note(b);
+}
+bool xren_const(xbuf *b, int x, uint64_t v, bool both)
+{
+    xren *r = b->ren;
+    if (r) for (int p = 0; p < 16; p++) if (r->ckind[p] == 1 + both && r->cval[p] == v) { ren_same(b, x, p); return true; }
+    return false;
+}
+void xren_is_const(xbuf *b, int x, uint64_t v, bool both)
+{
+    xren *r = b->ren;
+    if (!r) return;
+    int p = ren_rd(b, x);
+    r->ckind[p] = (uint8_t)(1 + both); r->kkind[p] = 0; r->cval[p] = v;
+}
+
+/* What an operation does with its operands (ModRM reg, r/m) */
+enum { K_RW, K_FULL, K_COPY, K_READ, K_TO_GPR, K_XMM_TO_GPR, K_GPR_FULL, K_GPR_RW, K_BAD };
+static int sse_kind(int pfx, uint8_t op)
+{
+    const bool scalar = pfx == P_F2 || pfx == P_F3;
+    switch (op) {
+    case 0x6F: case 0x28: return K_COPY;
+    case 0x10: return scalar ? K_RW : K_COPY;
+    case 0x12: case 0x16: return scalar ? K_FULL : K_RW;
+    case 0x5A: case 0x51: case 0x52: case 0x53: return scalar ? K_RW : K_FULL;
+    case 0x7E: return pfx == P_F3 ? K_FULL : K_XMM_TO_GPR;
+    case 0x6E: return K_GPR_FULL;
+    case 0x2A: case 0xC4: return K_GPR_RW;
+    case 0xD7: case 0x50: case 0x2C: case 0x2D: case 0xC5: return K_TO_GPR;
+    case 0x2E: case 0x2F: return K_READ;
+    case 0x70: case 0x5B: case 0xE6: return K_FULL;
+    case 0x11: case 0x13: case 0x17: case 0x29: case 0x2B: case 0x7F: case 0xD6: case 0xE7: case 0xF7: return K_BAD;
+    default: return K_RW;
+    }
+}
+static bool sse_makes_constant(uint8_t op)      /* of twice the same operand, whatever it is */
+{
+    return op == 0xEF || op == 0x57 || (op >= 0x74 && op <= 0x76) || (op >= 0xF8 && op <= 0xFB) || (op >= 0x64 && op <= 0x66) || op == 0xDF;
+}
+static int vex_pp(int pfx) { return pfx == P_66 ? 1 : pfx == P_F3 ? 2 : pfx == P_F2 ? 3 : 0; }
+/* map 1, 2, 3: 0F, 0F38, 0F3A. imm: -1, or the byte that follows */
+static void enc_sse(xbuf *b, int map, int kind, int pfx, int w, uint8_t op, int reg, int rm, int imm)
+{
+    const uint8_t ops[3] = {0x0F, map == 1 ? op : map == 2 ? 0x38 : 0x3A, op};
+    const int nops = map == 1 ? 2 : 3;
+    uint8_t *start = b->p;
+    if (!okreg(b, reg) || !okreg(b, rm)) return;
+    if (b->ren) {
+        xren *r = b->ren;
+        switch (kind) {
+        case K_COPY: ren_same(b, reg, ren_rd(b, rm)); return;
+        case K_FULL: rm = ren_rd(b, rm); reg = ren_wr(b, reg, rm); break;
+        case K_READ: reg = ren_rd(b, reg); rm = ren_rd(b, rm); break;
+        case K_TO_GPR: rm = ren_rd(b, rm); break;
+        case K_XMM_TO_GPR: reg = ren_rd(b, reg); break;
+        case K_GPR_FULL: reg = ren_wr(b, reg, -1); break;
+        case K_BAD: bad(b); return;
+        default:
+            if (kind == K_RW && rm == reg && map == 1 && imm < 0 && sse_makes_constant(op)) { rm = reg = ren_wr(b, reg, -1); break; }
+            if (kind == K_RW) rm = ren_rd(b, rm);
+            int p = ren_rd(b, reg);
+            if (r->frozen || (ren_alone(r, reg) && !r->full[p] && !r->ckind[p])) { ren_kill(r, p); ren_note(b); reg = p; break; }
+            int q = ren_alloc(b, 1u << p | (kind == K_RW ? 1u << rm : 0));
+            r->map[reg] = (int8_t)q;
+            enc_vex(b, map, vex_pp(pfx), w, op, q, p, rm);
+            if (imm >= 0) xb_u8(b, (uint8_t)imm);
+            return;
+        }
+    }
+    enc_rr(b, pfx, w, 0, ops, nops, reg, rm);
+    if (imm >= 0 && b->p != start) xb_u8(b, (uint8_t)imm);
+}
+/* a load of all of name x, or a store from it */
+static void enc_load(xbuf *b, int pfx, uint8_t op, int x, xmem m, bool all)
+{
+    if (b->ren) {
+        int v = ren_vreg(b, m), p = ren_find(b->ren, v);
+        if (all && p >= 0) { ren_same(b, x, p); return; }
+        if (p >= 0 && pfx == P_F3 && op == 0x7E) { enc_rr(b, P_F3, 0, 0, OP2(0x0F, 0x7E), ren_wr(b, x, p), p); return; }     /* its low half */
+        if (p >= 0 && pfx == P_66 && op == 0x6E) {               /* vinsertps: its low word, zero above */
+            enc_vex(b, 3, 1, 0, 0x21, ren_wr(b, x, p), p, p);
+            xb_u8(b, 0x0E);
+            return;
+        }
+        int q = ren_wr(b, x, -1);
+        enc_rm(b, pfx, 0, 0, OP2(0x0F, op), q, m);
+        if (all && v >= 0) { b->ren->full[q] = 1u << v; ren_note(b); }
+        return;
+    }
+    enc_rm(b, pfx, 0, 0, OP2(0x0F, op), x, m);
+}
+static void enc_store(xbuf *b, int pfx, uint8_t op, xmem m, int x, int size)
+{
+    int p = ren_rd(b, x), v = ren_vreg(b, m);
+    enc_rm(b, pfx, 0, 0, OP2(0x0F, op), p, m);
+    ren_stored(b, m, size);
+    if (size == 16 && v >= 0) { b->ren->full[p] |= 1u << v; ren_note(b); }
+}
+
 /* ---------------------------------------------------------------- moves */
 
 void x_mov_rr(xbuf *b, int w, int dst, int src)
@@ -167,11 +537,13 @@ void x_mov_st(xbuf *b, int size, xmem m, int src)
     case 8: enc_rm(b, 0, 1, 0, OP1(0x89), src, m); break;
     default: bad(b); break;
     }
+    ren_stored(b, m, size);
 }
 
 void x_mov_mi(xbuf *b, int size, xmem m, int32_t imm)
 {
     if (!oksize(b, size)) return;
+    ren_stored(b, m, size);
     if (size == 1) { enc_rm(b, 0, 0, 0, OP1(0xC6), 0, m); xb_u8(b, (uint8_t)imm); return; }
     if (size == 2) { enc_rm(b, P_66, 0, 0, OP1(0xC7), 0, m); xb_u16(b, (uint16_t)imm); return; }
     enc_rm(b, 0, size == 8, 0, OP1(0xC7), 0, m);
@@ -225,6 +597,7 @@ void x_alu_rm(xbuf *b, int op, int w, int dst, xmem m)
 void x_alu_mr(xbuf *b, int op, int w, xmem m, int src)
 {
     enc_rm(b, 0, w, 0, OP1((uint8_t)(op << 3 | 1)), src, m);
+    ren_stored(b, m, 8);
 }
 void x_alu_ri(xbuf *b, int op, int w, int dst, int32_t imm)
 {
@@ -233,6 +606,7 @@ void x_alu_ri(xbuf *b, int op, int w, int dst, int32_t imm)
 }
 void x_alu_mi(xbuf *b, int op, int w, xmem m, int32_t imm)
 {
+    ren_stored(b, m, 8);
     if (fits8(imm)) { enc_rm(b, 0, w, 0, OP1(0x83), op, m); xb_u8(b, (uint8_t)imm); }
     else { enc_rm(b, 0, w, 0, OP1(0x81), op, m); xb_u32(b, (uint32_t)imm); }
 }
@@ -292,6 +666,7 @@ void x_xchg_rr(xbuf *b, int w, int a, int c) { enc_rr(b, 0, w, 0, OP1(0x87), c, 
 size_t x_jcc32(xbuf *b, int cc)
 {
     if (!okcc(b, cc)) cc = XCC_O;
+    xren_freeze(b);
     xb_u8(b, 0x0F); xb_u8(b, (uint8_t)(0x80 | cc));
     size_t at = xb_len(b);
     xb_u32(b, 0);
@@ -299,14 +674,20 @@ size_t x_jcc32(xbuf *b, int cc)
 }
 size_t x_jmp32(xbuf *b)
 {
+    xren_freeze(b);
     xb_u8(b, 0xE9);
     size_t at = xb_len(b);
+    if (b->ren && b->ren->naway < 3) {
+        ren_facts(b, &b->ren->away[b->ren->naway++], true);
+        b->ren->called = false;
+    }
     xb_u32(b, 0);
     return at;
 }
 size_t x_jcc8(xbuf *b, int cc)
 {
     if (!okcc(b, cc)) cc = XCC_O;
+    xren_freeze(b);
     xb_u8(b, (uint8_t)(0x70 | cc));
     size_t at = xb_len(b);
     xb_u8(b, 0);
@@ -314,6 +695,7 @@ size_t x_jcc8(xbuf *b, int cc)
 }
 size_t x_jmp8(xbuf *b)
 {
+    xren_freeze(b);
     xb_u8(b, 0xEB);
     size_t at = xb_len(b);
     xb_u8(b, 0);
@@ -321,8 +703,11 @@ size_t x_jmp8(xbuf *b)
 }
 bool x_patch32(xbuf *b, size_t at, size_t target)
 {
+    size_t behind = b->ren && target == xb_len(b) ? ren_rejoin(b, at) : 0;
+    if (behind) target = behind;
     int64_t rel = (int64_t)target - (int64_t)(at + 4);
     if (at + 4 > xb_len(b) || !fits32(rel)) return bad(b);
+    if (behind) ; else if (target == xb_len(b)) ren_join(b, at); else if (target <= at && !ren_backward(b, target)) return false;
     int32_t v = (int32_t)rel;
     if (!b->count) memcpy(b->start + at, &v, 4);
     return true;
@@ -331,18 +716,19 @@ bool x_patch8(xbuf *b, size_t at, size_t target)
 {
     int64_t rel = (int64_t)target - (int64_t)(at + 1);
     if (at + 1 > xb_len(b) || !fits8(rel)) return bad(b);
+    if (target == xb_len(b)) ren_join(b, at); else if (target <= at && !ren_backward(b, target)) return false;
     if (!b->count) b->start[at] = (uint8_t)(int8_t)rel;
     return true;
 }
-void x_call_r(xbuf *b, int r) { enc_rr(b, 0, 0, 0, OP1(0xFF), 2, r); }
-void x_call_m(xbuf *b, xmem m) { enc_rm(b, 0, 0, 0, OP1(0xFF), 2, m); }
+void x_call_r(xbuf *b, int r) { enc_rr(b, 0, 0, 0, OP1(0xFF), 2, r); ren_call(b); }
+void x_call_m(xbuf *b, xmem m) { enc_rm(b, 0, 0, 0, OP1(0xFF), 2, m); ren_call(b); }
 void x_jmp_r(xbuf *b, int r) { enc_rr(b, 0, 0, 0, OP1(0xFF), 4, r); }
 void x_jmp_m(xbuf *b, xmem m) { enc_rm(b, 0, 0, 0, OP1(0xFF), 4, m); }
 void x_ret(xbuf *b) { xb_u8(b, 0xC3); }
 void x_push_r(xbuf *b, int r) { if (!okreg(b, r)) return; rex(b, 0, 0, 0, r, 0); xb_u8(b, (uint8_t)(0x50 + (r & 7))); }
 void x_pop_r(xbuf *b, int r) { if (!okreg(b, r)) return; rex(b, 0, 0, 0, r, 0); xb_u8(b, (uint8_t)(0x58 + (r & 7))); }
 void x_push_m(xbuf *b, xmem m) { enc_rm(b, 0, 0, 0, OP1(0xFF), 6, m); }
-void x_pop_m(xbuf *b, xmem m) { enc_rm(b, 0, 0, 0, OP1(0x8F), 0, m); }
+void x_pop_m(xbuf *b, xmem m) { enc_rm(b, 0, 0, 0, OP1(0x8F), 0, m); ren_stored(b, m, 8); }
 void x_push_i32(xbuf *b, int32_t imm) { xb_u8(b, 0x68); xb_u32(b, (uint32_t)imm); }
 void x_pushfq(xbuf *b) { xb_u8(b, 0x9C); }
 void x_popfq(xbuf *b) { xb_u8(b, 0x9D); }
@@ -370,40 +756,44 @@ void x_lock_cmpxchg(xbuf *b, int size, xmem m, int src)
 {
     if (!oksize(b, size)) return;
     int pfx = P_LOCK | (size == 2 ? P_66 : 0);
+    ren_stored(b, m, size);
     enc_rm(b, pfx, size == 8, size == 1 && src >= 4, OP2(0x0F, (uint8_t)(size == 1 ? 0xB0 : 0xB1)), src, m);
 }
 void x_lock_xadd(xbuf *b, int size, xmem m, int src)
 {
     if (!oksize(b, size)) return;
     int pfx = P_LOCK | (size == 2 ? P_66 : 0);
+    ren_stored(b, m, size);
     enc_rm(b, pfx, size == 8, size == 1 && src >= 4, OP2(0x0F, (uint8_t)(size == 1 ? 0xC0 : 0xC1)), src, m);
 }
 
 /* ------------------------------------------------------------------ SSE */
 
-void x_movdqu_ld(xbuf *b, int x, xmem m) { enc_rm(b, P_F3, 0, 0, OP2(0x0F, 0x6F), x, m); }
-void x_movdqu_st(xbuf *b, xmem m, int x) { enc_rm(b, P_F3, 0, 0, OP2(0x0F, 0x7F), x, m); }
-void x_movq_ld(xbuf *b, int x, xmem m) { enc_rm(b, P_F3, 0, 0, OP2(0x0F, 0x7E), x, m); }
-void x_movd_ld(xbuf *b, int x, xmem m) { enc_rm(b, P_66, 0, 0, OP2(0x0F, 0x6E), x, m); }
-void x_movq_st(xbuf *b, xmem m, int x) { enc_rm(b, P_66, 0, 0, OP2(0x0F, 0xD6), x, m); }
-void x_movd_st(xbuf *b, xmem m, int x) { enc_rm(b, P_66, 0, 0, OP2(0x0F, 0x7E), x, m); }
-void x_movdqa_ld(xbuf *b, int x, xmem m) { enc_rm(b, P_66, 0, 0, OP2(0x0F, 0x6F), x, m); }
-void x_movdqa_st(xbuf *b, xmem m, int x) { enc_rm(b, P_66, 0, 0, OP2(0x0F, 0x7F), x, m); }
+void x_movdqu_ld(xbuf *b, int x, xmem m) { enc_load(b, P_F3, 0x6F, x, m, true); }
+void x_movdqu_st(xbuf *b, xmem m, int x) { enc_store(b, P_F3, 0x7F, m, x, 16); }
+void x_movq_ld(xbuf *b, int x, xmem m) { enc_load(b, P_F3, 0x7E, x, m, false); }
+void x_movd_ld(xbuf *b, int x, xmem m) { enc_load(b, P_66, 0x6E, x, m, false); }
+void x_movq_st(xbuf *b, xmem m, int x) { enc_store(b, P_66, 0xD6, m, x, 8); }
+void x_movd_st(xbuf *b, xmem m, int x) { enc_store(b, P_66, 0x7E, m, x, 4); }
+void x_movdqa_ld(xbuf *b, int x, xmem m) { enc_load(b, P_66, 0x6F, x, m, true); }
+void x_movdqa_st(xbuf *b, xmem m, int x) { enc_store(b, P_66, 0x7F, m, x, 16); }
 
 size_t x_jrcxz8(xbuf *b)
 {
+    xren_freeze(b);
     xb_u8(b, 0xE3);
     size_t at = xb_len(b);
     xb_u8(b, 0);
     return at;
 }
 void x_mfence(xbuf *b) { xb_u8(b, 0x0F); xb_u8(b, 0xAE); xb_u8(b, 0xF0); }
-void x_stmxcsr(xbuf *b, xmem m) { enc_rm(b, P_NONE, 0, 0, OP2(0x0F, 0xAE), 3, m); }
+void x_stmxcsr(xbuf *b, xmem m) { enc_rm(b, P_NONE, 0, 0, OP2(0x0F, 0xAE), 3, m); ren_stored(b, m, 4); }
 void x_ldmxcsr(xbuf *b, xmem m) { enc_rm(b, P_NONE, 0, 0, OP2(0x0F, 0xAE), 2, m); }
 void x_vzeroupper(xbuf *b) { xb_u8(b, 0xC5); xb_u8(b, 0xF8); xb_u8(b, 0x77); }
 void x_xchg_mr(xbuf *b, int size, xmem m, int r)
 {
     if (!oksize(b, size)) return;
+    ren_stored(b, m, size);
     enc_rm(b, size == 2 ? P_66 : 0, size == 8, size == 1 && r >= 4, OP1((uint8_t)(size == 1 ? 0x86 : 0x87)), r, m);
 }
 void x_shrd_ri(xbuf *b, int w, int dst, int src, uint8_t imm)
@@ -425,23 +815,23 @@ static int sse_pfx(xbuf *b, int pfx)
 void x_sse_rr(xbuf *b, int pfx, uint8_t op, int w, int dst, int src)
 {
     int p = sse_pfx(b, pfx);
-    if (p >= 0) enc_rr(b, p, w, 0, OP2(0x0F, op), dst, src);
+    if (p >= 0) enc_sse(b, 1, sse_kind(p, op), p, w, op, dst, src, -1);
 }
-void x_psllq_ri(xbuf *b, int x, uint8_t imm)
-{
-    uint8_t *start = b->p;
-    enc_rr(b, P_66, 0, 0, OP2(0x0F, 0x73), 6, x);
-    if (b->p != start) xb_u8(b, imm);
-}
+void x_psllq_ri(xbuf *b, int x, uint8_t imm) { x_sse_shift_ri(b, 0x73, 6, x, imm); }
 void x_sse_rri(xbuf *b, int pfx, uint8_t op, int dst, int src, uint8_t imm)
 {
-    uint8_t *start = b->p;
-    x_sse_rr(b, pfx, op, 0, dst, src);
-    if (b->p != start) xb_u8(b, imm);
+    int p = sse_pfx(b, pfx);
+    if (p >= 0) enc_sse(b, 1, sse_kind(p, op), p, 0, op, dst, src, imm);
 }
 void x_sse_shift_ri(xbuf *b, uint8_t op, int digit, int x, uint8_t imm)
 {
     if (op < 0x71 || op > 0x73 || (op == 0x73 ? (digit != 2 && digit != 3 && digit != 6 && digit != 7) : (digit != 2 && digit != 4 && digit != 6))) { bad(b); return; }
+    if (!okreg(b, x)) return;
+    if (b->ren) {
+        int p = ren_rd(b, x), q = ren_wr(b, x, p);
+        if (p != q) { enc_vex(b, 1, 1, 0, op, digit, q, p); xb_u8(b, imm); return; }     /* the new register is VEX.vvvv */
+        x = p;
+    }
     uint8_t *start = b->p;
     enc_rr(b, P_66, 0, 0, OP2(0x0F, op), digit, x);
     if (b->p != start) xb_u8(b, imm);
@@ -449,20 +839,74 @@ void x_sse_shift_ri(xbuf *b, uint8_t op, int digit, int x, uint8_t imm)
 void x_sse_rm(xbuf *b, int pfx, uint8_t op, int w, int reg, xmem m)
 {
     int p = sse_pfx(b, pfx);
-    if (p >= 0) enc_rm(b, p, w, 0, OP2(0x0F, op), reg, m);
+    if (p < 0) return;
+    if (op == 0x11 || op == 0x29 || op == 0x7F) { enc_store(b, p, op, m, reg, p == P_F2 ? 8 : p == P_F3 && op == 0x11 ? 4 : 16); return; }
+    if (b->ren) switch (sse_kind(p, op)) {
+    case K_COPY: enc_load(b, p, op, reg, m, true); return;
+    case K_FULL: case K_GPR_FULL: reg = ren_wr(b, reg, -1); break;
+    case K_READ: reg = ren_rd(b, reg); break;
+    case K_TO_GPR: break;
+    case K_RW: case K_GPR_RW:
+        if (op == 0x10) { reg = ren_wr(b, reg, -1); break; }       /* movss, movsd: zero above */
+        int from = ren_rd(b, reg), to = ren_wr(b, reg, from);
+        ren_move(b, to, from);
+        reg = to;
+        break;
+    default: bad(b); return;
+    }
+    enc_rm(b, p, w, 0, OP2(0x0F, op), reg, m);
 }
 void x_sse38_rr(xbuf *b, uint8_t op, int dst, int src)
 {
-    enc_rr(b, P_66, 0, 0, (const uint8_t[]){0x0F, 0x38, op}, 3, dst, src);
+    const bool full = (op >= 0x1C && op <= 0x1E) || (op >= 0x20 && op <= 0x25) || (op >= 0x30 && op <= 0x35) || op == 0x41 || op == 0xDB;
+    enc_sse(b, 2, full ? K_FULL : op == 0x17 ? K_READ : op == 0x10 || op == 0x14 || op == 0x15 ? K_BAD : K_RW, P_66, 0, op, dst, src, -1);
 }
+void x_pextrq(xbuf *b, int r, int xmm) { enc_sse(b, 3, K_XMM_TO_GPR, P_66, 1, 0x16, xmm, r, 1); }
+void x_pinsrq(xbuf *b, int xmm, int r) { enc_sse(b, 3, K_GPR_RW, P_66, 1, 0x22, xmm, r, 1); }
 void x_sse3a_rri(xbuf *b, uint8_t op, int dst, int src, uint8_t imm)
 {
-    uint8_t *start = b->p;
-    enc_rr(b, P_66, 0, 0, (const uint8_t[]){0x0F, 0x3A, op}, 3, dst, src);
-    if (b->p != start) xb_u8(b, imm);
+    enc_sse(b, 3, op == 0x08 || op == 0x09 || op == 0xDF ? K_FULL : K_RW, P_66, 0, op, dst, src, imm);
 }
 
 void x_fnstcw(xbuf *b, xmem m) { enc_rm(b, P_NONE, 0, 0, OP1(0xD9), 7, m); }
 void x_fldcw(xbuf *b, xmem m) { enc_rm(b, P_NONE, 0, 0, OP1(0xD9), 5, m); }
 void x_fnstsw(xbuf *b, xmem m) { enc_rm(b, P_NONE, 0, 0, OP1(0xDD), 7, m); }
 void x_fnclex(xbuf *b) { xb_u8(b, 0xDB); xb_u8(b, 0xE2); }
+
+/* LOCAL: see hao/x86.h */
+static void vex3(xbuf *b, int map, int pp, int w, uint8_t op, int dst, int a, int s)
+{
+    if (b->ren && okreg(b, dst) && okreg(b, a) && okreg(b, s)) {
+        a = ren_rd(b, a); s = ren_rd(b, s);
+        xren *r = b->ren;
+        int p = r->map[dst];
+        if (p == a || p == s || p < 0) {                          /* in place only if nothing else is lost */
+            if (p < 0 || (!r->frozen && (!ren_alone(r, dst) || r->full[p] || r->ckind[p]))) r->map[dst] = (int8_t)(p = ren_alloc(b, 1u << a | 1u << s));
+            else ren_kill(r, p);
+        } else { p = ren_wr(b, dst, a); if (p == s) { bad(b); return; } }
+        r->used[p] = ++r->tick;
+        ren_note(b);
+        dst = p;
+    }
+    enc_vex(b, map, pp, w, op, dst, a, s);
+}
+void x_vex_rrr(xbuf *b, int pp, uint8_t op, int dst, int a, int s)
+{
+    if (pp & ~3) { bad(b); return; }
+    vex3(b, 1, pp, 0, op, dst, a, s);
+}
+void x_vex38_rrr(xbuf *b, uint8_t op, int dst, int a, int s) { vex3(b, 2, 1, 0, op, dst, a, s); }
+void x_fma231(xbuf *b, uint8_t op, int w, int dst, int a, int s)
+{
+    if ((op & 0xF8) != 0xB8) { bad(b); return; }
+    if (b->ren && okreg(b, dst) && okreg(b, a) && okreg(b, s)) {
+        a = ren_rd(b, a); s = ren_rd(b, s);
+        int p = ren_rd(b, dst), q = b->ren->frozen || (ren_alone(b->ren, dst) && !b->ren->full[p] && !b->ren->ckind[p]) ? p : ren_alloc(b, 1u << a | 1u << s | 1u << p);
+        ren_move(b, q, p);
+        ren_kill(b->ren, q);
+        b->ren->map[dst] = (int8_t)q;
+        ren_note(b);
+        dst = q;
+    }
+    enc_vex(b, 2, 1, w, op, dst, a, s);
+}

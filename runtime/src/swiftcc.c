@@ -39,6 +39,7 @@
  * one of two values. callee_pop in runtime.c uses it only when the
  * caller's frame geometry gives no exact value.
  */
+#include "hao/sysimage.h"
 #include "hao/runtime.h"
 #include "hao/bridge.h"
 #include "hao/gmap.h"
@@ -1021,6 +1022,8 @@ typedef struct genres {
     uint64_t native;
     char *context;          /* the entity's context, "Swift.ThrowingTaskGroup.Iterator" */
     char result[8];         /* G? mangled: "xSg", "q_Sg", "q0_Sg", ... */
+    char rassoc[32];        /* or, not empty, the result is G.Name?: Name, and G's index */
+    uint8_t rparam;
     uint8_t is_async, throwing;
     int8_t self_reg;        /* -2 not found yet, -1 none, 0-7 x0-x7, 20 x20 */
     /* a module-level generic function: its formal parameters' registers and generic parameters (ngen 0: a method) */
@@ -1040,6 +1043,7 @@ typedef struct genres {
      * parameters' and witness tables' counts in the call (a class passes neither), and for a protocol extension
      * the associated type's descriptor and the protocol's requirements' base (shape.assoc) */
     const void *ctx_desc, *ctx_assoc, *ctx_reqbase;
+    char ctx_name[128];         /* LOCAL ADDITION: A.Name with its protocol, "7ElementSTQz" (assoc_spelling) */
     uint8_t ctx_n, ctx_nwt, ctx_proto, ctx_class;
     int8_t ctx_base;   /* the associated type is a base protocol's: its witness table's slot in Self's, else -1 */
     struct genres *next;
@@ -1126,9 +1130,26 @@ static int genres_param(const char *t)
     return -1;
 }
 
-/* Parse a demangled entity (tests/host/bridge.c checks the spellings) */
-bool hao_swift_genres_demangled(const char *d, char *context, size_t n, int *param, bool *throwing)
+/* LOCAL ADDITION: "A.Name?" or "Swift.Optional<A.Name>", A..L: the parameter's index and Name, else -1 */
+static int genres_param_assoc(const char *t, char *assoc, size_t an)
 {
+    size_t len = strlen(t);
+    const char *e = t + len - 1;
+    if (len > 16 && !strncmp(t, "Swift.Optional<", 15) && *e == '>') t += 15;
+    else if (len < 4 || *e != '?') return -1;
+    if (*t < 'A' || *t > 'L' || t[1] != '.' || e <= t + 2 || (size_t)(e - (t + 2)) >= an) return -1;
+    for (const char *p = t + 2; p < e; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_')) return -1;
+    memcpy(assoc, t + 2, (size_t)(e - (t + 2)));
+    assoc[e - (t + 2)] = 0;
+    return *t - 'A';
+}
+
+/* Parse a demangled entity (tests/host/bridge.c checks the spellings). ASSOC, when not NULL (32 bytes): a result
+ * A.Name? is taken too, Name there; empty for a result A?. */
+static bool genres_demangled(const char *d, char *context, size_t n, int *param, bool *throwing, char *assoc)
+{
+    if (assoc) *assoc = 0;
     *throwing = false;
     if (!strncmp(d, "static ", 7)) d += 7;
     if (*d == '(' || strstr(d, "(extension in ") || strstr(d, " in ")) return false;   /* extensions, local entities */
@@ -1145,10 +1166,14 @@ bool hao_swift_genres_demangled(const char *d, char *context, size_t n, int *par
     for (const char *p = d; p < end; p++) if (*p == '.') dot = p;
     if (!dot || dot == d || (size_t)(dot - d) >= n) return false;
     for (const char *p = d; p < dot; p++) if (*p == '<' || *p == ' ' || *p == '(') return false;
-    if ((*param = genres_param(t)) < 0) return false;
+    if ((*param = genres_param(t)) < 0 && (!assoc || (*param = genres_param_assoc(t, assoc, 32)) < 0)) return false;
     memcpy(context, d, (size_t)(dot - d));
     context[dot - d] = 0;
     return true;
+}
+bool hao_swift_genres_demangled(const char *d, char *context, size_t n, int *param, bool *throwing)
+{
+    return genres_demangled(d, context, n, param, throwing, NULL);
 }
 
 /* "dispatch thunk of Module.Proto.name(params) [async] [throws[(E)]] -> A.Assoc?": the protocol, Assoc and
@@ -1681,6 +1706,29 @@ bool hao_swift_gencall_opaque_requirements(const char *d)
     return true;
 }
 
+/* LOCAL ADDITION: the descriptor of the associated type NAME that the protocol with the mangling M (LEN CL) declares,
+ * and its requirements' base. A protocol of the standard library is a substitution ("ScI"); any other ends with its
+ * kind "P" where it is a context, so in "$s6Output7Combine9PublisherPTl", but not in "$s7Combine9PublisherMp" and
+ * "...TL". M may have the "P" or not. */
+static const void *proto_symbol(const char *m, size_t cl, const char *suffix)
+{
+    char a[400];
+    snprintf(a, sizeof a, "$s%.*s%s", (int)cl, m, suffix);
+    const void *p = dlsym(RTLD_DEFAULT, a);
+    if (p || cl < 2 || m[cl - 1] != 'P') return p;
+    snprintf(a, sizeof a, "$s%.*s%s", (int)cl - 1, m, suffix);
+    return dlsym(RTLD_DEFAULT, a);
+}
+static const void *proto_assoc_symbol(const char *name, const char *m, size_t cl)
+{
+    char a[400];
+    snprintf(a, sizeof a, "$s%zu%s%.*sTl", strlen(name), name, (int)cl, m);
+    const void *p = dlsym(RTLD_DEFAULT, a);
+    if (p || !cl || m[cl - 1] == 'P') return p;
+    snprintf(a, sizeof a, "$s%zu%s%.*sPTl", strlen(name), name, (int)cl, m);
+    return dlsym(RTLD_DEFAULT, a);
+}
+
 /* A protocol extension's result Self.Name (shape.assoc): the associated type's descriptor and its protocol's
  * requirements' base ("$s" LEN NAME PROTO "Tl", "$s" PROTO "TL"), PROTO the extended protocol (mangling M, LEN
  * CL, descriptor DESC) or, when Name is inherited, one of its base protocols. A base protocol's witness table is
@@ -1691,12 +1739,7 @@ bool hao_swift_gencall_opaque_requirements(const char *d)
 static bool gc_proto_assoc(genres *g, const char *m, size_t cl, const uint32_t *desc)
 {
     const hao_gencall_shape *s = &g->shape;
-    char a[300];
-    snprintf(a, sizeof a, "$s%zu%s%.*sTl", strlen(s->assoc), s->assoc, (int)cl, m);
-    if ((g->ctx_assoc = dlsym(RTLD_DEFAULT, a))) {
-        snprintf(a, sizeof a, "$s%.*sTL", (int)cl, m);
-        return (g->ctx_reqbase = dlsym(RTLD_DEFAULT, a)) != NULL;
-    }
+    if ((g->ctx_assoc = proto_assoc_symbol(s->assoc, m, cl))) return (g->ctx_reqbase = proto_symbol(m, cl, "TL")) != NULL;
     uint32_t h[5];
     if (!genres_read((uint64_t)(uintptr_t)desc, h, sizeof h) || h[3] > 64 || h[4] > 512) return false;
     const char *reqsig = (const char *)desc + 24, *reqs = reqsig + 12 * h[3];
@@ -1725,12 +1768,40 @@ static bool gc_proto_assoc(genres *g, const char *m, size_t cl, const uint32_t *
         }
         base++;
         if (!qs || ql < 5 || strncmp(qs, "$s", 2) || strcmp(qs + ql - 2, "Mp") || !at) continue;
-        snprintf(a, sizeof a, "$s%zu%s%.*sTl", strlen(s->assoc), s->assoc, (int)(ql - 4), qs + 2);
-        if (!(g->ctx_assoc = dlsym(RTLD_DEFAULT, a))) continue;
-        snprintf(a, sizeof a, "$s%.*sTL", (int)(ql - 4), qs + 2);
-        if (!(g->ctx_reqbase = dlsym(RTLD_DEFAULT, a)) || at > 127) return false;
+        if (!(g->ctx_assoc = proto_assoc_symbol(s->assoc, qs + 2, ql - 4))) continue;
+        if (!(g->ctx_reqbase = proto_symbol(qs + 2, ql - 4, "TL")) || at > 127) return false;
         g->ctx_base = (int8_t)at;
         return true;
+    }
+    return false;
+}
+
+/* LOCAL ADDITION: the mangling of A.NAME with the protocol that declares it ("7ElementSTQz", "6Output7Combine9PublisherPQz"),
+ * A the first parameter of the N generic requirements at SIG: its protocols there, or their bases. */
+static bool assoc_spelling(const char *name, const char *sig, unsigned n, unsigned depth, char *out, size_t size)
+{
+    for (unsigned i = 0; i < n && depth < 8; i++) {
+        uint32_t f, h[5];
+        int32_t prel, qrel;
+        const char *r = sig + 12 * i;
+        char subject[2] = {0}, a[400];
+        if (!genres_read((uint64_t)(uintptr_t)r, &f, 4) || !genres_read((uint64_t)(uintptr_t)(r + 4), &prel, 4) ||
+            !genres_read((uint64_t)(uintptr_t)(r + 8), &qrel, 4)) return false;
+        if ((f & 0x1f) != 0 || !genres_read((uint64_t)(uintptr_t)(r + 4 + prel), subject, 2) || subject[0] != 'x' || subject[1]) continue;
+        uint64_t q = (uint64_t)(uintptr_t)(r + 8) + (uint64_t)(int64_t)(qrel & ~3);
+        if ((qrel & 1) && !genres_read(q, &q, 8)) return false;
+        Dl_info info;
+        if (!q || (qrel & 2) || !dladdr((const void *)(uintptr_t)q, &info) || !info.dli_sname || info.dli_saddr != (void *)(uintptr_t)q) continue;
+        const char *m = info.dli_sname + (info.dli_sname[0] == '_');
+        size_t l = strlen(m);
+        if (l < 5 || strncmp(m, "$s", 2) || strcmp(m + l - 2, "Mp")) continue;
+        for (unsigned p = 0; p < 2; p++) {                   /* a protocol of the standard library, or another ("P") */
+            int k = snprintf(a, sizeof a, "$s%zu%s%.*s%sTl", strlen(name), name, (int)l - 4, m + 2, p ? "P" : "");
+            if (k <= 0 || (size_t)k >= sizeof a || !dlsym(RTLD_DEFAULT, a)) continue;
+            return (size_t)snprintf(out, size, "%.*sQz", k - 4, a + 2) < size;
+        }
+        if (genres_read(q, h, sizeof h) && h[3] <= 64 &&
+            assoc_spelling(name, (const char *)(uintptr_t)q + 24, h[3], depth + 1, out, size)) return true;
     }
     return false;
 }
@@ -1753,7 +1824,7 @@ static bool gc_bind_context(genres *g, const char *sym)
         const uint32_t *desc = NULL;
         snprintf(name, sizeof name, "$s%.*sMn", (int)cl, sym + 3);
         if (kind != 'P') desc = dlsym(RTLD_DEFAULT, name + 0);
-        if (!desc) { snprintf(name, sizeof name, "$s%.*sMp", (int)cl, sym + 3); desc = dlsym(RTLD_DEFAULT, name); }
+        if (!desc) desc = proto_symbol(sym + 3, cl, "Mp");
         if (!desc) return false;
         uint32_t flags;
         if (!genres_read((uint64_t)(uintptr_t)desc, &flags, 4)) return false;
@@ -1783,6 +1854,10 @@ static bool gc_bind_context(genres *g, const char *sym)
                 }
                 if (h[2] < n0) return false;
                 nwt = h[2] - n0;
+                /* LOCAL FIX: Swift resolves no "7ElementQz": the declaring protocol belongs to it. Without, no result of
+                 * a generic struct's function that is A.Element was converted, IndexingIterator.next() among them. */
+                if (s->result == 3 && (h[1] > 64 || !assoc_spelling(s->assoc, b + 8 + ((h[0] + 3u) & ~3u), h[1], 0, g->ctx_name, sizeof g->ctx_name)))
+                    s->result = 0;
             }
             g->ctx_desc = desc;
         } else return false;
@@ -1835,18 +1910,15 @@ static bool genres_bind_thunk(uint64_t native, const char *sym, bool is_async)
     }
     demangled_free(d, buf);
     if (!ok || !name[0]) return false;
-    char ident[80], mangled[400];
+    char ident[80];
     snprintf(ident, sizeof ident, "%zu%s", strlen(name), name);
     const char *at = strstr(sym + 3, ident);
     if (!at || at == sym + 3 || (size_t)(at - (sym + 3)) > 200) return false;
     int plen = (int)(at - (sym + 3));
     const void *pd, *base, *ad;
-    snprintf(mangled, sizeof mangled, "$s%.*sMp", plen, sym + 3);
-    pd = dlsym(RTLD_DEFAULT, mangled);
-    snprintf(mangled, sizeof mangled, "$s%.*sTL", plen, sym + 3);
-    base = dlsym(RTLD_DEFAULT, mangled);
-    snprintf(mangled, sizeof mangled, "$s%zu%s%.*sTl", strlen(assoc), assoc, plen, sym + 3);
-    ad = dlsym(RTLD_DEFAULT, mangled);
+    pd = proto_symbol(sym + 3, (size_t)plen, "Mp");
+    base = proto_symbol(sym + 3, (size_t)plen, "TL");
+    ad = proto_assoc_symbol(assoc, sym + 3, (size_t)plen);
     if (!pd || !base || !ad || hao_image_for_addr((uint64_t)(uintptr_t)pd)) return false;
     if (!genres_by_name) genres_by_name = (genres_env_fn *)dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInEnvironment");
     if (!genres_by_name) return false;
@@ -1894,7 +1966,7 @@ bool hao_swift_genres_bind(uint64_t native, const char *sym, bool is_async)
     if (hao_gmap_get1(&genres_fns, native)) return true;
     demangle_fn dm = demangler();
     if (!dm) return false;
-    char buf[2048], context[512], *d = demangle_full(dm, sym + 1, len - 1, buf, sizeof buf);
+    char buf[2048], context[512], rassoc[32] = "", *d = demangle_full(dm, sym + 1, len - 1, buf, sizeof buf);
     if (!d) return false;
     int param = -1;
     bool throwing;
@@ -1927,7 +1999,7 @@ bool hao_swift_genres_bind(uint64_t native, const char *sym, bool is_async)
         context[0] = 0;
     } else {
         ngen = 0;
-        parsed = hao_swift_genres_demangled(d, context, sizeof context, &param, &throwing);
+        parsed = genres_demangled(d, context, sizeof context, &param, &throwing, rassoc);
     }
     demangled_free(d, buf);
     if (!parsed) return false;
@@ -1938,6 +2010,7 @@ bool hao_swift_genres_bind(uint64_t native, const char *sym, bool is_async)
         if (!(g->sym = strdup(sym))) { free(g->context); free(g); return false; }
         g->gc = true;
         g->shape = shape;
+        memcpy(g->ctx_name, gtmp.ctx_name, sizeof g->ctx_name);
         g->ctx_desc = gtmp.ctx_desc; g->ctx_assoc = gtmp.ctx_assoc; g->ctx_reqbase = gtmp.ctx_reqbase;
         g->ctx_n = gtmp.ctx_n; g->ctx_nwt = gtmp.ctx_nwt; g->ctx_proto = gtmp.ctx_proto; g->ctx_class = gtmp.ctx_class; g->ctx_base = gtmp.ctx_base;
     } else if (ngen) {
@@ -1948,7 +2021,11 @@ bool hao_swift_genres_bind(uint64_t native, const char *sym, bool is_async)
         memcpy(g->params, params, sizeof params);
         g->sym = own;
         g->type_start = own + (ftype - sym);
-    } else genres_mangle(g->result, param);
+    } else {
+        genres_mangle(g->result, param);
+        memcpy(g->rassoc, rassoc, sizeof rassoc);
+        g->rparam = (uint8_t)param;
+    }
     g->is_async = is_async;
     g->throwing = throwing;
     g->self_reg = -2;
@@ -1994,12 +2071,67 @@ static bool genres_self(uint64_t m, const char *context)
     return t.text && !depth && w == n;
 }
 
+static const void *gc_assoc_type(genres *g, const void *const *args, const void *const *witnesses);
+static bool genres_metadata(uint64_t m);
+/* LOCAL ADDITION: G.Name? in the context of SELF, the metadata of a generic struct or enum: the result of
+ * Combine.AsyncPublisher.Iterator.next() async -> A.Output? (a browser ended its `for await` over an AnyPublisher<X?, Never>
+ * by releasing 0x2). The context's descriptor (after a nominal type's seven fields: two relative pointers, then
+ * NumParams, NumRequirements, NumKeyArguments, Flags, a byte per parameter, and 12-byte requirements) names the
+ * protocols G conforms to; the one that declares Name, or a direct base of it, gives the type through its witness
+ * table, which the metadata holds after the parameters, one per requirement with a key argument, in order. */
+static const void *genres_context_assoc(const genres *g, uint64_t self)
+{
+    uint64_t desc = *(const uint64_t *)(uintptr_t)(self + 8);
+    uint16_t h[4];
+    uint8_t params[16];
+    uint64_t at = desc + 28 + 8;
+    if (!genres_read(at, h, sizeof h) || !h[0] || h[0] > 16 || g->rparam >= h[0] || h[1] > 64 || h[2] > 64 ||
+        !genres_read(at + 8, params, h[0])) return NULL;
+    for (unsigned k = 0; k < h[0]; k++) if (params[k] != 0x80) return NULL;   /* no packs or eliminated parameters */
+    at += 8 + ((h[0] + 3u) & ~3u);
+    char want[8];
+    genres_mangle(want, g->rparam);
+    size_t wl = strlen(want) - 2;   /* without "Sg" */
+    want[wl] = 0;
+    const void *arg, *wt;
+    if (!genres_read(self + 16 + 8 * g->rparam, &arg, 8) || !genres_metadata((uint64_t)(uintptr_t)arg)) return NULL;
+    for (unsigned i = 0, key = h[0]; i < h[1]; i++, at += 12) {
+        uint32_t f;
+        int32_t prel, qrel;
+        if (!genres_read(at, &f, 4) || !genres_read(at + 4, &prel, 4) || !genres_read(at + 8, &qrel, 4)) return NULL;
+        unsigned slot = key;
+        if (f & 0x80) key++;
+        char subject[8] = {0};
+        if ((f & 0x1f) != 0 || !(f & 0x80) || slot >= h[2] || (qrel & 2) ||   /* a Swift protocol's conformance */
+            !genres_read(at + 4 + (uint64_t)(int64_t)prel, subject, wl + 1) || strcmp(subject, want)) continue;
+        uint64_t q = at + 8 + (uint64_t)(int64_t)(qrel & ~3);
+        if ((qrel & 1) && !genres_read(q, &q, 8)) return NULL;   /* indirect */
+        Dl_info info;
+        const char *qs = q && dladdr((const void *)(uintptr_t)q, &info) && info.dli_saddr == (void *)(uintptr_t)q ? info.dli_sname : NULL;
+        size_t ql = qs ? strlen(qs) : 0;
+        if (qs && *qs == '_') { qs++; ql--; }
+        if (!qs || ql < 5 || strncmp(qs, "$s", 2) || strcmp(qs + ql - 2, "Mp")) continue;
+        genres p = {0};
+        _Static_assert(sizeof p.shape.assoc == sizeof g->rassoc, "Name's size");
+        memcpy(p.shape.assoc, g->rassoc, sizeof g->rassoc);
+        p.shape.assoc_opt = true;
+        p.ctx_proto = 1;
+        p.ctx_base = -1;
+        if (!gc_proto_assoc(&p, qs + 2, ql - 4, (const uint32_t *)(uintptr_t)q)) continue;
+        if (!genres_read(self + 16 + 8 * slot, &wt, 8)) return NULL;
+        const void *args[1] = {arg}, *wts[1] = {wt};
+        return gc_assoc_type(&p, args, wts);
+    }
+    return NULL;
+}
+
 /* G? in Self's context, or NULL when SELF is not Self's metadata; cached per (function, value) */
 static const void *genres_result_type(const genres *g, uint64_t self)
 {
     const void *r = NULL;
     if (genres_type_get(g, self, &r)) return r;
-    if (genres_self(self, g->context)) {
+    if (genres_self(self, g->context) && g->rassoc[0]) r = genres_context_assoc(g, self);
+    else if (genres_self(self, g->context)) {
         static genres_resolve_fn *resolve;
         if (!resolve) resolve = (genres_resolve_fn *)dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext2");
         uint64_t desc = *(const uint64_t *)(uintptr_t)(self + 8);
@@ -2263,17 +2395,29 @@ static const void *gc_assoc_type(genres *g, const void *const *args, const void 
         uint64_t w = (uint64_t)(uintptr_t)witnesses[k];
         key[g->ctx_n + k] = (const void *)(uintptr_t)w;
     }
-    /* one key argument: the whole key of the resolution (genres_names) */
-    uint64_t k0 = (uint64_t)(uintptr_t)g + GENRES_NAME_ASSOC, k1 = g->ctx_n + g->ctx_nwt == 1 ? (uint64_t)(uintptr_t)key[0] : 0;
+    /* one parameter: the whole key of the resolution (genres_names); its witness tables follow from it */
+    uint64_t k0 = (uint64_t)(uintptr_t)g + GENRES_NAME_ASSOC, k1 = g->ctx_n == 1 ? (uint64_t)(uintptr_t)key[0] : 0;
     if ((t = genres_name_get(k0, k1))) return t;
-    char m[48];
-    int n = snprintf(m, sizeof m, "x%zu%sQz%s", strlen(s->assoc), s->assoc, s->assoc_opt ? "Sg" : "");
+    char m[136];
+    int n = snprintf(m, sizeof m, "%s%s", g->ctx_name, s->assoc_opt ? "Sg" : "");
     if (n <= 0 || (size_t)n >= sizeof m) return NULL;
     hao_crit_enter();
     t = resolve(m, (size_t)n, g->ctx_desc, key);
     hao_crit_leave();
     genres_name_put(k0, k1, t);
     return t;
+}
+
+/* LOCAL ADDITION: is WT a witness table: its first word a conformance descriptor, whose first field leads to a protocol? */
+static bool gc_table(uint64_t wt)
+{
+    uint64_t cd, pd;
+    int32_t rel;
+    uint32_t flags;
+    if (!wt || (wt & 7) || !genres_read(wt, &cd, 8) || !cd || (cd & 3) || !genres_read(cd, &rel, 4)) return false;
+    pd = cd + (uint64_t)(int64_t)(rel & ~1);
+    if ((rel & 1) && !genres_read(pd, &pd, 8)) return false;
+    return pd && !(pd & 3) && genres_read(pd, &flags, 4) && (flags & 0x1f) == 3;
 }
 
 /* The complete candidate set for supported, register-only Swift signatures.
@@ -2289,6 +2433,14 @@ static bool gc_arguments(const genres *g, const hao_cpu *c, const void **args, c
     unsigned base = s->nres + s->ngpr, max = s->has_self ? 4 : 0;
     if (s->has_self && (g->ctx_proto || g->ctx_class)) max = 0;
     unsigned nw = s->result == 3 ? g->ctx_nwt : 0;
+    /* LOCAL FIX: the parameters whose types a conversion uses; only those must agree. KeyedDecodingContainer's
+     * decodeIfPresent<T>(_: T.Type, forKey: K) -> T? passes the container's metadata and T's: read as two parameters
+     * or as self's and one, T is the same and K is not used. The call was declined, and an Optional<String> that was
+     * not there reached the app as an object at 2 (tests/decode_optional.swift). */
+    unsigned used = 0;
+    for (unsigned k = 0; k < (s->result == 2 ? s->nres : s->result == 1 ? 1u : 0u); k++) used |= 1u << s->res[k];
+    for (unsigned k = 0; k < s->nlend; k++) used |= 1u << s->lend[k].letter;
+    if (s->result == 3) used = ~0u;
     /* A possible layout on the stack cannot be excluded by inspecting GP
      * registers. Decline the entire call rather than omit that candidate. */
     if (base + max + s->ngen + nw > 8) return false;
@@ -2301,6 +2453,12 @@ static bool gc_arguments(const genres *g, const hao_cpu *c, const void **args, c
                 if (!gc_offset_holds(s, c, at)) continue;
                 for (unsigned k = 0; k < s->ngen; k++) a[k] = (const void *)(uintptr_t)c->x[at + k];
                 for (unsigned k = 0; k < nw; k++) w[k] = (const void *)(uintptr_t)c->x[at + s->ngen + k];
+                /* LOCAL FIX: IndexingIterator<[T]>.next() has the iterator's metadata there and nothing after it: not
+                 * the metadata of a collection, whose witness table would follow. Taken for both, the call was
+                 * declined, and a `for` loop in unoptimised code never saw its end (tests/enum_optionals.swift). */
+                bool tables = true;
+                for (unsigned k = 0; k < nw; k++) tables = tables && gc_table(c->x[at + s->ngen + k]);
+                if (!tables) continue;
             } else {
                 /* Opaque generic value self carries its own metadata instead
                  * of separate context arguments. Its descriptor must match. */
@@ -2328,7 +2486,9 @@ static bool gc_arguments(const genres *g, const hao_cpu *c, const void **args, c
                     if (c->x[s->nres + s->meta[k].reg] != (uint64_t)(uintptr_t)a[s->meta[k].letter]) valid = false;
                 if (!valid) continue;
             }
-            if (found && (memcmp(args, a, s->ngen * sizeof *a) || memcmp(witnesses, w, nw * sizeof *w))) {
+            bool differs = found && memcmp(witnesses, w, nw * sizeof *w);
+            for (unsigned k = 0; found && k < s->ngen; k++) if ((used >> k & 1) && args[k] != a[k]) differs = true;
+            if (differs) {
                 if (hao_opt.bridge_check) fprintf(HAO_DIAG, "hao: native generic call %s: ambiguous metadata, conversion declined\n", g->sym);
                 return false;
             }
@@ -3234,9 +3394,11 @@ int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t
     uint16_t o[HAO_SITEPACK_MAX];
     uint8_t w[HAO_SITEPACK_MAX];
     const char *why = NULL;
+    int slots;   /* LOCAL FIX: what the callee reads, when that is more than the word copy passes; else 0 */
     if (e) {
         uint64_t v = e[2];
-        unsigned li = (unsigned)(v >> 16);
+        unsigned li = (unsigned)(v >> 16) & 0xffffff;
+        slots = (int)(v >> 48);
         n = (int)(v & 0xff);
         reg = (int)((v >> 8) & 0xff);
         if (n && li) for (int j = 0; j < n; j++) { o[j] = sitepack_layouts[li - 1].off[j]; w[j] = sitepack_layouts[li - 1].w[j]; }
@@ -3246,6 +3408,8 @@ int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t
         bool called = reg >= 0;
         n = reg < 0 ? 0 : sitepack_scan(lr - 4, native, o, w, &why);
         if (reg < 0) reg = SITEPACK_DIRECT;
+        slots = n > 0 ? 0 : hao_swift_callee_stack_slots(native);
+        if (slots <= HAO_NATIVE_STACK_WORDS || slots > HAO_SITEPACK_MAX) slots = 0;
         if (hao_verbose && !hao_opt.bridge_check) {
             /* guarded processes (no HAO_BRIDGE_CHECK): the decision once per site, with what the callee shows */
             hao_x86_stackuse u;
@@ -3275,7 +3439,7 @@ int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t
                 li = ++sitepack_nlayouts;
                 for (int j = 0; j < n; j++) { sitepack_layouts[li - 1].off[j] = o[j]; sitepack_layouts[li - 1].w[j] = w[j]; }
             }
-            s[2] = (uint64_t)n | (uint64_t)reg << 8 | (uint64_t)li << 16;
+            s[2] = (uint64_t)n | (uint64_t)reg << 8 | (uint64_t)li << 16 | (uint64_t)slots << 48;
             hao_gmap_publish(&sitepacks, s, key);
         }
         pthread_mutex_unlock(&sitepack_lock);
@@ -3288,8 +3452,25 @@ int hao_swift_sitepack(const hao_cpu *c, uint64_t native, uint16_t *off, uint8_t
         } else if (why && hao_opt.bridge_check)
             fprintf(HAO_DIAG, "hao: packed stack arguments at %#llx refused (%s): word copy\n", (unsigned long long)(lr - 4), why);
     }
+    /* LOCAL FIX: the word copy is right but too short. Foundation's DateComponents(calendar:timeZone:era:...) reads 22
+     * slots past x7; the last three fields came from the native stack, and every Calendar.date(from:) returned nil. */
+    if (n <= 0 && slots) {
+        for (int j = 0; j < slots; j++) { off[j] = (uint16_t)(8 * j); width[j] = 8; }
+        return slots;
+    }
     if (n <= 0 || (reg != SITEPACK_DIRECT && untag(c->x[reg]) != untag(native))) return 0;
     memcpy(off, o, (size_t)n * sizeof *o);
     memcpy(width, w, (size_t)n);
     return n;
+}
+
+/* LOCAL: whether hao_swift_sitepack (if packed is asked for this plan) answers 0 for this call whatever the registers hold, and the
+ * function reads nothing of what the guest passed on the stack. Both answers stay for the process. */
+bool hao_swift_site_plain(const hao_cpu *c, uint64_t native, bool packed)
+{
+    uint64_t lr = c->x[30], key[2] = {lr, native};
+    if (!lr || (lr & 3) || !native || hao_swift_callee_stack_slots(native) != 0) return false;
+    if (!packed) return true;
+    const uint64_t *e = hao_gmap_get(&sitepacks, key);
+    return e && !(e[2] & 0xff) && !(e[2] >> 48);
 }

@@ -70,8 +70,7 @@
 /* libdyld's direct image queries avoid dladdr's additional closest-symbol
  * walk. Hao's identity interposer routes guest addresses through its image
  * registry and leaves native addresses to dyld. */
-extern const struct mach_header *dyld_image_header_containing_address(const void *addr);
-extern const char *dyld_image_path_containing_address(const void *addr);
+#include "hao/sysimage.h"
 
 enum { SWIFTCALL_GETTER = 1, SWIFTCALL_SETTER, SWIFTCALL_MODIFY, SWIFTCALL_FUNCTION, SWIFTCALL_DISPATCH_THUNK,
        SWIFTCALL_METHOD_DESCRIPTOR, SWIFTCALL_ASYNC_FUNCTION_POINTER };
@@ -392,7 +391,8 @@ static bool header_uuid(const struct mach_header_64 *h, char out[33])
         if (lc->cmdsize < sizeof *lc || lc->cmdsize > (uint64_t)(end - p)) return false;
         if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
             const uint8_t *u = ((const struct uuid_command *)(const void *)lc)->uuid;
-            for (unsigned i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02x", u[i]);
+            for (unsigned i = 0; i < 16; i++) { out[2 * i] = "0123456789abcdef"[u[i] >> 4]; out[2 * i + 1] = "0123456789abcdef"[u[i] & 15]; }
+            out[32] = 0;
             return true;
         }
         p += lc->cmdsize;
@@ -419,7 +419,7 @@ static void resolve(hao_swiftcall *r, void *handle, const void *h)
     if (!__atomic_compare_exchange_n(&r->resolving, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     uint64_t addr = 0, impl = 0;
     void *a = dlsym(handle, r->symbol + (r->symbol[0] == '_'));
-    if (a && dyld_image_header_containing_address(a) == h) addr = (uint64_t)(uintptr_t)a;
+    if (a && hao_image_header_at(a) == h) addr = (uint64_t)(uintptr_t)a;
     size_t n = strlen(r->symbol);
     if (r->kind == SWIFTCALL_METHOD_DESCRIPTOR) impl = descriptor_impl((const void *)(uintptr_t)addr);
     else if (r->kind == SWIFTCALL_DISPATCH_THUNK && n > 2 && n < 1024 && !strcmp(r->symbol + n - 2, "Tj")) {
@@ -427,9 +427,9 @@ static void resolve(hao_swiftcall *r, void *handle, const void *h)
         memcpy(tq, r->symbol + (r->symbol[0] == '_'), n + 1 - (r->symbol[0] == '_'));
         tq[strlen(tq) - 1] = 'q';
         const void *d = dlsym(handle, tq);
-        if (d && dyld_image_header_containing_address(d) == h) impl = descriptor_impl(d);
+        if (d && hao_image_header_at(d) == h) impl = descriptor_impl(d);
     }
-    if (impl && dyld_image_header_containing_address((const void *)(uintptr_t)impl) != h) impl = 0;
+    if (impl && hao_image_header_at((const void *)(uintptr_t)impl) != h) impl = 0;
     r->addr = addr;
     r->impl = impl;
     __atomic_store_n(&r->resolved, true, __ATOMIC_RELEASE);   /* last: a fork before this redoes it */
@@ -479,14 +479,14 @@ const hao_swiftcall *hao_swiftcall_bind(uint64_t native)
     load();
     if (!nrows) return NULL;
     hao_crit_enter();
-    const struct mach_header *h = dyld_image_header_containing_address((const void *)(uintptr_t)native);
+    const struct mach_header *h = hao_image_header_at((const void *)(uintptr_t)native);
     hao_crit_leave();
     if (!h) return NULL;
     char uuid[33];
     bool have_uuid = header_uuid((const struct mach_header_64 *)h, uuid);
     const uint64_t *e = hao_gmap_get1(&libs, (uint64_t)(uintptr_t)h);
     const hao_swiftcall *found = NULL;
-    const char *path = dyld_image_path_containing_address(h);
+    const char *path = hao_image_path_at(h);
     bool foundation = is_foundation_image(path);
     /* Foundation probing calls dlopen/dlsym. Do it before taking the Swift
      * table lock: dyld can re-enter Hao and invert the loader/table lock order. */

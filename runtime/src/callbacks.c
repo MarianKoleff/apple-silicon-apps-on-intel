@@ -296,7 +296,7 @@ static void patch_struct(hao_thread *t, const cb_arg *ca)
         int k = __builtin_ctz(m);
         uint64_t g = __atomic_load_n(&s[k], __ATOMIC_RELAXED);
         HAO_LOG(2, "%s+%d = %#llx%s\n", l->name, 8 * k, (unsigned long long)g, hao_is_guest_function(g) ? " (guest)" : "");
-        if (!hao_is_guest_function(g)) continue;
+        if (!hao_is_guest_callee(g)) continue;
         uint64_t e = hao_thunk_for(g);
         if (e != g && __atomic_compare_exchange_n(&s[k], &g, e, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             __atomic_fetch_add(&st_patched, 1, __ATOMIC_RELAXED);
@@ -314,7 +314,7 @@ static void trap_cbstruct(hao_thread *t, uint64_t idx)
         /* Upgrade raw guest code or its ordinary thunk only. Preserve an
          * already typed entry or explicit Swift adapter. */
         uint64_t g = hao_thunk_target(a);
-        if (!g && hao_is_guest_function(a)) g = a;
+        if (!g && hao_is_guest_callee(a)) g = a;
         if (g) t->cpu.x[x] = api->callback_sig[0] == 'v' ? hao_guest_entry_for_void_sig(g, api->callback_sig)
                                                          : hao_guest_entry_for_sig(g, api->callback_sig);
     }
@@ -337,7 +337,7 @@ static uint64_t st_swift_meta;
 static void thunk_word(uint64_t *w)
 {
     uint64_t g = *w;
-    if (hao_is_guest_function(g)) {
+    if (hao_is_guest_callee(g)) {
         uint64_t e = hao_thunk_for(g);
         if (e != g) *w = e;
     }

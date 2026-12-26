@@ -29,6 +29,16 @@ def test_public_entitlement_filter():
     }
 
 
+def test_sandbox_exceptions():
+    path = "com.apple.security.temporary-exception.files.absolute-path.read-write"
+    original = {"com.apple.security.app-sandbox": True, path: ["/"], "com.apple.private.tcc.allow": ["x"]}
+    keep = lambda e, **k: hao_embed.stub_entitlements(e, public_only_mode=True, **k)
+    assert keep(original) == {"com.apple.security.app-sandbox": True}
+    assert keep(original, sandbox_exceptions=True) == {"com.apple.security.app-sandbox": True, path: ["/"]}
+    assert keep({path: ["/"]}, sandbox_exceptions=True) == {}          # nothing to except without a sandbox
+
+
 if __name__ == "__main__":
     test_public_entitlement_filter()
+    test_sandbox_exceptions()
     print("PASS: public entitlement filter removes Apple-private, identity, and temporary-exception entitlements")

@@ -112,16 +112,23 @@ static int effect(uint32_t i, int64_t *off)
     }
 }
 
+/* LOCAL ADDITION: a stub's last instruction, BR x16 or BRAA x16, x17, reached by a call or jump with x8 unwritten: x8 goes on
+ * to another image's function. If that one returns indirectly, x8 is its result's buffer and so an input here; if not, it
+ * ignores x8. A key path's getter for a property of macOS is such a function (SwiftUI's EnvironmentValues.dismiss). */
+static bool is_stub_end(uint32_t i) { return i == 0xD61F0200 || i == 0xD71F0A11; }
+
 static bool walk(a64_fetch_fn fetch, void *ctx, uint64_t pc, int depth, int *budget)
 {
+    bool jumped = depth > 0;
     for (;;) {
         uint32_t i;
         int64_t off = 0;
         if (--*budget < 0 || !fetch(ctx, pc, &i)) return false;
+        if (jumped && is_stub_end(i)) return true;
         int e = effect(i, &off);
         if (e & R) return true;
         if (e & (W | STOP)) return false;
-        if (e & JUMP) { pc += (uint64_t)off; continue; }
+        if (e & JUMP) { pc += (uint64_t)off; jumped = true; continue; }
         /* BL with x8 not yet written: x8 reaches the callee, which takes it as an input when its own code
          * reads it first. After the call x8 is the callee's (caller-saved), so the walk ends here. */
         if (e & CALL) return depth < 4 && walk(fetch, ctx, pc + (uint64_t)off, depth + 1, budget);

@@ -28,6 +28,7 @@
  * prepares it (hao_blocks_heal). Not covered: copy/dispose of blocks with
  * small (relative) descriptors.
  */
+#include <immintrin.h>
 #include "hao/runtime.h"
 #include "hao/bridge.h"
 #include <pthread.h>
@@ -61,11 +62,17 @@ static bool enabled(void)
     return !hao_opt.no_block_thunks;
 }
 
-/* [a, a+n) lies inside one guest image's mapped range */
+/* [a, a+n) lies inside one mapped segment of a guest image. LOCAL FIX: not only between the image's first
+ * and last byte: segments may lie apart (Bun links them so), the space between them is reserved without
+ * access, and an argument that merely holds such an address was read there (SIGBUS). */
 static bool in_guest_image(uint64_t a, uint64_t n)
 {
     hao_image *im = hao_image_for_addr(a);
-    return im && hao_image_extent(im, a) - a >= n;
+    if (!im || hao_image_extent(im, a) - a < n) return false;
+    if (!im->n_identity_ranges) return true;
+    for (uint32_t k = 0; k < im->n_identity_ranges; k++)
+        if (a >= im->identity_ranges[k][0] && a < im->identity_ranges[k][1]) return im->identity_ranges[k][1] - a >= n;
+    return false;
 }
 
 /* [a, a+n) lies inside this thread's guest stack (no wrap-around for a near 2^64) */
@@ -170,7 +177,7 @@ static void prepare_block(uint64_t *b)
     uint64_t inv = b[2];
     uint64_t guest = hao_thunk_target(inv);   /* ordinary plain thunk only */
     if (!guest) guest = inv;
-    if (hao_is_guest_function(guest)) {
+    if (hao_is_guest_callee(guest)) {
         const char *sig = block_signature(b);
         /* Keep previously plain nonvoid/unknown entries on their old path.
          * Compiler void encodings start with v; other forms remain generic. */
@@ -184,7 +191,7 @@ static void prepare_block(uint64_t *b)
          * each helper is patched once */
         for (int k = 2; k <= 3; k++) {
             uint64_t h = d[k];
-            if (!hao_is_guest_function(h)) continue;
+            if (!hao_is_guest_callee(h)) continue;
             if (patch(&d[k], h, hao_thunk_for(h))) __atomic_fetch_add(&st_helpers, 1, __ATOMIC_RELAXED);
         }
     }
@@ -201,7 +208,7 @@ static void prepare_byref(uint64_t *r)
 {
     for (int k = 2; k <= 3; k++) {
         uint64_t h = r[k + 1];      /* keep at +24, destroy at +32 */
-        if (hao_is_guest_function(h) && patch(&r[k + 1], h, hao_thunk_for(h))) __atomic_fetch_add(&st_byref, 1, __ATOMIC_RELAXED);
+        if (hao_is_guest_callee(h) && patch(&r[k + 1], h, hao_thunk_for(h))) __atomic_fetch_add(&st_byref, 1, __ATOMIC_RELAXED);
     }
 }
 
@@ -353,7 +360,7 @@ static bool heap_guest_block(hao_thread *t, uint64_t a)
     if (!read_words(t, a, b, 1, RW_SCAN) || !is_block_isa(b[0]) || !read_words(t, a + 8, b + 1, 3, RW_SCAN)) return false;
     uint64_t guest = hao_thunk_target(b[2]);
     if (!guest) guest = b[2];
-    if (!hao_is_guest_function(guest) || !in_guest_image(b[3], 16)) return false;
+    if (!hao_is_guest_callee(guest) || !in_guest_image(b[3], 16)) return false;
     if (guest != b[2]) {
         /* A healed plain block is not new work unless its authoritative void
          * descriptor resolves to a different typed entry. In particular do
@@ -389,6 +396,90 @@ static void prepare_arg_in(hao_thread *t, uint64_t a, bool image)
 
 static void prepare_arg(hao_thread *t, uint64_t a) { prepare_arg_in(t, a, true); }
 
+/* LOCAL ADDITION: what the scan below asks of a value first. It runs before every call into macOS, which reads up to eight registers,
+ * most of them stale, and asking each question in full (two image searches, one among all functions of the image, a read with all its
+ * precautions) took longer than all the rest of the call. Nearly every value is one of these and needs nothing: unaligned; in the
+ * shared cache; in the main thread's native stack; on the guest's stack or the heap, with a first word that is no block's; in an image,
+ * the same value as before (a class, a constant: static_plain). True: nothing to do for it. The full questions answer the rest. */
+static uint64_t static_plain[1024];     /* address | generation of the image list << 48: in an image with 32 bytes after it, no function */
+typedef struct { uint64_t stack_lo, stack_size, live, gen, vm; bool probe; } scan_ctx;
+/* scan_pointers' bounds, each twice; known once */
+static struct { __m128i sign, low, base, span, cache, cspan, ms, mspan; bool known; } scan_v;
+__attribute__((noinline, cold)) static void scan_bounds(void)
+{
+    block_cache_init();
+    uint64_t main_lo, main_size;
+    hao_main_stack_window(&main_lo, &main_size);
+    const uint64_t top = 1ull << 63;
+    scan_v.sign = _mm_set1_epi64x(INT64_MIN);
+    scan_v.low = _mm_set1_epi64x(3);
+    scan_v.base = _mm_set1_epi64x(0x100000000ll);
+    scan_v.span = _mm_set1_epi64x((long long)((0x800000000000ull - 0x100000000ull) ^ top));
+    scan_v.cache = _mm_set1_epi64x((long long)block_cache_lo);
+    scan_v.cspan = _mm_set1_epi64x((long long)((block_cache_hi - block_cache_lo) ^ top));
+    scan_v.ms = _mm_set1_epi64x((long long)main_lo);
+    scan_v.mspan = _mm_set1_epi64x((long long)(main_size ^ top));
+    if (main_size) __atomic_store_n(&scan_v.known, true, __ATOMIC_RELEASE);       /* else asked again: not known this early */
+}
+static inline uint64_t *static_plain_at(uint64_t a) { return &static_plain[(a * 0x9E3779B97F4A7C15ull) >> 54]; }
+static inline void scan_begin(scan_ctx *s, const hao_thread *t)
+{
+    if (__builtin_expect(!__atomic_load_n(&scan_v.known, __ATOMIC_ACQUIRE), 0)) scan_bounds();
+    s->stack_lo = (uint64_t)(uintptr_t)t->stack;
+    s->stack_size = t->stack_size;
+    s->live = t->cpu.x[31] > GUEST_RED_ZONE ? t->cpu.x[31] - GUEST_RED_ZONE : 0;
+    s->gen = __atomic_load_n(&hao_image_gen, __ATOMIC_ACQUIRE) << 48;
+    s->probe = hao_probe_safe(t) && __atomic_load_n(&scan_v.known, __ATOMIC_RELAXED);
+    const uint64_t *g = hao_vm_gen;
+    s->vm = g ? __atomic_load_n(g, __ATOMIC_ACQUIRE) & ((1ull << 28) - 1) : UINT64_MAX;
+}
+/* for a value scan_pointers chose */
+static inline bool scan_skip(const scan_ctx *s, uint64_t a)
+{
+    uint64_t w;
+    if (a - s->stack_lo < s->stack_size) {
+        if (a & 7) return true;
+        if (a < s->live || s->stack_lo + s->stack_size - a < 48) return false;
+        memcpy(&w, (const void *)(uintptr_t)a, 8);
+        return !is_block_isa(w) && w > 1;                            /* 0 and 1: perhaps a byref */
+    }
+    if (hao_guest_range_maybe(a)) {
+        if (__atomic_load_n(static_plain_at(a), __ATOMIC_RELAXED) != (a | s->gen)) return false;
+        if (a & 7) return true;
+        memcpy(&w, hao_code_view(a, 8), 8);
+        return !is_block_isa(w);
+    }
+    if (a & 7) return true;                                          /* heap_candidate, the rest of which scan_pointers asked */
+    if (!s->probe) return false;
+    uint64_t e = __atomic_load_n(unreadable_slot(a), __ATOMIC_RELAXED);
+    if ((e & UR_PAGE) == (a >> 12) + 1) return e >> 36 == s->vm;     /* still unreadable: read_words' answer too */
+    return hao_probe_read8(a, &w) && !is_block_isa(w);
+}
+/* Which of the eight values at v can need anything at all: bit k. The tests that look at the value alone, two values at a time:
+ * unaligned, below 4 GB (no guest image, stack or heap is there: the page zero of arm64 programs), above 2^47, in the shared cache,
+ * in the main thread's native stack. */
+__attribute__((target("sse4.2"))) static inline unsigned scan_pointers(const uint64_t *v)
+{
+    const __m128i sign = scan_v.sign, low = scan_v.low, zero = _mm_setzero_si128(), base = scan_v.base, span = scan_v.span;
+    const __m128i cache = scan_v.cache, cspan = scan_v.cspan, ms = scan_v.ms, mspan = scan_v.mspan;
+    unsigned m = 0;
+    for (int k = 0; k < 8; k += 2) {
+        /* one by one: translated code has just stored them so, and a load over two stores waits for both */
+        __m128i x = _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd((const double *)(const void *)(v + k)), (const double *)(const void *)(v + k + 1)));
+        __m128i ok = _mm_and_si128(_mm_cmpeq_epi64(_mm_and_si128(x, low), zero), _mm_cmpgt_epi64(span, _mm_xor_si128(_mm_sub_epi64(x, base), sign)));
+        __m128i no = _mm_or_si128(_mm_cmpgt_epi64(cspan, _mm_xor_si128(_mm_sub_epi64(x, cache), sign)),
+                                  _mm_cmpgt_epi64(mspan, _mm_xor_si128(_mm_sub_epi64(x, ms), sign)));
+        m |= (unsigned)_mm_movemask_pd(_mm_castsi128_pd(_mm_andnot_si128(no, ok))) << k;
+    }
+    return m;
+}
+void hao_scan_forget(uint64_t a) { __atomic_store_n(static_plain_at(a), 0, __ATOMIC_RELAXED); }
+/* a was asked in full: no function */
+static inline void scan_note(const scan_ctx *s, uint64_t a)
+{
+    if ((a & 7) || in_guest_image(a, 32)) __atomic_store_n(static_plain_at(a), a | s->gen, __ATOMIC_RELAXED);
+}
+
 /* Stack argument slots scanned for blocks at each native call. Only the
  * blocks and byrefs they point to are prepared; the slots themselves are
  * never rewritten (a slot holding a guest function address may be a saved
@@ -406,21 +497,24 @@ void hao_thunk_native_args_mask(hao_thread *t, unsigned mask, bool swiftcc)
     hao_swift_objects_args(t);
     hao_cpu *c = &t->cpu;
     bool on = enabled();
-    for (unsigned m = mask & 0xffu; m; m &= m - 1) {
+    scan_ctx sc;
+    scan_begin(&sc, t);
+    for (unsigned m = mask & 0xffu & scan_pointers(c->x); m; m &= m - 1) {
         int k = __builtin_ctz(m);
         uint64_t a = c->x[k];
-        if (!a) continue;
+        if (scan_skip(&sc, a)) continue;
         /* most values (integers, heap and native pointers) lie in no guest image: one range search
          * answers both image lookups for them */
         bool image = hao_guest_range_maybe(a);
         if (image && hao_is_guest_function(a)) { c->x[k] = swiftcc ? hao_swift_thunk_for(a) : hao_thunk_for(a); continue; }
+        if (image) scan_note(&sc, a);
         if (on) prepare_arg_in(t, a, image);
     }
     if (!on || !(mask >> 8) || !on_guest_stack(t, c->x[31], 8 * STACK_ARG_SLOTS)) return;
     const uint64_t *sp = (const uint64_t *)(uintptr_t)c->x[31];
-    for (unsigned m = (mask >> 8) & 0xffu; m; m &= m - 1) {
+    for (unsigned m = (mask >> 8) & 0xffu & scan_pointers(sp); m; m &= m - 1) {
         int k = __builtin_ctz(m);
-        if (sp[k]) prepare_arg(t, sp[k]);
+        if (!(sp[k] & 7) && !scan_skip(&sc, sp[k])) prepare_arg(t, sp[k]);
     }
 }
 
@@ -531,12 +625,20 @@ bool hao_blocks_heal(uint64_t a0, uint64_t target)
  * whether the slot is a function pointer the method will call or a value it
  * hands back (a void * context, an NSValue's pointer) that guest code
  * compares with its own address (hao_thunk_native_code_slots). */
-void hao_thunk_native_blocks(hao_thread *t)
+void hao_thunk_native_blocks_in(hao_thread *t, unsigned regs)
 {
     hao_swift_objects_args(t);
     if (!enabled()) return;
-    for (int k = 0; k < 8; k++) prepare_arg(t, t->cpu.x[k]);
+    scan_ctx sc;
+    scan_begin(&sc, t);
+    for (unsigned m = regs & 0xffu & scan_pointers(t->cpu.x); m; m &= m - 1) {
+        uint64_t a = t->cpu.x[__builtin_ctz(m)];
+        if ((a & 7) || scan_skip(&sc, a)) continue;
+        if (hao_guest_range_maybe(a) && !hao_is_guest_function(a)) scan_note(&sc, a);
+        prepare_arg(t, a);
+    }
 }
+void hao_thunk_native_blocks(hao_thread *t) { hao_thunk_native_blocks_in(t, 0xff); }
 
 /* A native method is about to receive the argument slots its encoding
  * types as code (hao_sig_msgsend_facts: '^?' function pointers, '@?' blocks,
@@ -575,7 +677,7 @@ void hao_blocks_register_image(hao_image *img)
         uint64_t a = (img->sects[s].addr + 7) & ~7ull, end = img->sects[s].addr + img->sects[s].size;
         for (; a + 32 <= end; a += 8) {
             uint64_t *b = (uint64_t *)(uintptr_t)a;
-            if (b[0] != isa || (b[1] >> 32) || !((uint32_t)b[1] & BLOCK_IS_GLOBAL) || !hao_is_guest_function(b[2])) continue;
+            if (b[0] != isa || (b[1] >> 32) || !((uint32_t)b[1] & BLOCK_IS_GLOBAL) || !hao_is_guest_callee(b[2])) continue;
             prepare_block(b);
             st_global++;
         }

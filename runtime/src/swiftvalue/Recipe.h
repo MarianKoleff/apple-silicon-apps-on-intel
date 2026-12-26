@@ -3,8 +3,15 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "Common.h"
-typedef struct { uint64_t size, offset; uint32_t consumed; } empty_plan;
+/* owned (LOCAL ADDITION): the word lies in a struct whose layout only its native module knows (URL): it keeps the native
+ * encoding in guest storage too */
+typedef struct { uint64_t size, offset; uint32_t consumed, owned; } empty_plan;
 int discover_empty_plan(const void *type, empty_plan *out);
+/* LOCAL ADDITION: how many Optionals and enum cases without data may take a pointer word's inhabitants (upstream: 2);
+ * at most 255 (swiftvalue.c field_word); the two below in Recipe.c */
+enum { HAO_SV_XI_LEVELS = 64 };
+int pointer_nil_word(uint64_t word, unsigned consumed, int source, uint64_t receiver);
+int nil_receiver_bits(const void *type, const empty_plan *plan, uint64_t *bits);   /* the word TYPE's own witnesses write */
 /* Whether TYPE is an Optional whose nil is an extra inhabitant of a native
  * spare-bit enum that differs between arm64 and x86_64 (translated by the
  * walk from the mpenum table's masks). */

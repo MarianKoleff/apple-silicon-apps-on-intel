@@ -22,6 +22,8 @@
  *    (hao_tables_plan, src/bridge.c), which the generic native-call path
  *    looks up.
  */
+#include <malloc/malloc.h>
+#include "hao/macho.h"
 #include "hao/runtime.h"
 #include "hao/gen_stamp.h"
 #include "hao/bridge.h"
@@ -39,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -329,6 +332,9 @@ static const sigdb_ent sigdb[] = {
     /* exported functions with vector or complex values by value (sigdb cannot spell a vector, and
      * the register bridge splits a float complex's s0/s1 where SysV packs xmm0): abi.c's "!NT" and "jT" */
 #include "vecfn_gen.inc"
+    /* LOCAL ADDITION: the public functions of the SDK the tables above lack (scripts/signatures.py). They were made from
+     * what macOS's own programs import; other makers' apps call others (one: mstats, whose result went to address 1). */
+#include "sigdb_public.inc"
     {NULL, NULL}
 };
 /* CoreFoundation SPI: void CFLog(int32_t level, CFStringRef format, ...). No va_list variant is
@@ -441,27 +447,55 @@ static void trap_vfork(hao_thread *t, uint64_t a)
  * disjoint [lo, hi); written by the guest's POSIX and Mach VM calls, read on a
  * first call of a bare address. Neither path runs in a signal handler. */
 typedef struct { uint64_t lo, hi; } xrange;
-static xrange *xr;
-static size_t nxr, capxr;
+typedef struct { xrange *r; size_t n, cap; } xset;
+static xset execs, placed;   /* executable (above); LOCAL ADDITION: placed, see hao_guest_vm_placed */
 static pthread_mutex_t xr_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* under xr_lock: drop [lo, hi) from the set, splitting a range it cuts */
-static void xr_cut(uint64_t lo, uint64_t hi)
+/* under xr_lock */
+static void xr_room(xset *s)
 {
-    for (size_t k = 0; k < nxr; k++) {
-        if (xr[k].hi <= lo || xr[k].lo >= hi) continue;
-        if (xr[k].lo < lo && xr[k].hi > hi) {          /* split in two */
-            if (nxr == capxr) { capxr = capxr ? 2 * capxr : 16; xr = hao_alloc_check(realloc(xr, capxr * sizeof *xr), "guest executable ranges"); }
-            memmove(&xr[k + 2], &xr[k + 1], (nxr - k - 1) * sizeof *xr);
-            xr[k + 1] = (xrange){hi, xr[k].hi};
-            xr[k].hi = lo;
-            nxr++;
+    if (s->n < s->cap) return;
+    s->cap = s->cap ? 2 * s->cap : 16;
+    s->r = hao_alloc_check(realloc(s->r, s->cap * sizeof *s->r), "guest memory ranges");
+}
+/* drop [lo, hi) from the set, splitting a range it cuts */
+static void xr_cut(xset *s, uint64_t lo, uint64_t hi)
+{
+    for (size_t k = 0; k < s->n; k++) {
+        if (s->r[k].hi <= lo || s->r[k].lo >= hi) continue;
+        if (s->r[k].lo < lo && s->r[k].hi > hi) {          /* split in two */
+            xr_room(s);
+            memmove(&s->r[k + 2], &s->r[k + 1], (s->n - k - 1) * sizeof *s->r);
+            s->r[k + 1] = (xrange){hi, s->r[k].hi};
+            s->r[k].hi = lo;
+            s->n++;
             return;
         }
-        if (xr[k].lo < lo) xr[k].hi = lo;
-        else if (xr[k].hi > hi) xr[k].lo = hi;
-        else { memmove(&xr[k], &xr[k + 1], (nxr - k - 1) * sizeof *xr); nxr--; k--; }
+        if (s->r[k].lo < lo) s->r[k].hi = lo;
+        else if (s->r[k].hi > hi) s->r[k].lo = hi;
+        else { memmove(&s->r[k], &s->r[k + 1], (s->n - k - 1) * sizeof *s->r); s->n--; k--; }
     }
+}
+/* [lo, hi) is not in the set (xr_cut) */
+static void xr_add(xset *s, uint64_t lo, uint64_t hi)
+{
+    xr_room(s);
+    size_t k = 0;
+    while (k < s->n && s->r[k].lo < lo) k++;
+    memmove(&s->r[k + 1], &s->r[k], (s->n - k) * sizeof *s->r);
+    s->r[k] = (xrange){lo, hi};
+    s->n++;
+}
+static bool xr_has(const xset *s, uint64_t a)
+{
+    size_t lo = 0, hi = s->n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (s->r[mid].hi <= a) lo = mid + 1;
+        else if (s->r[mid].lo > a) hi = mid;
+        else return true;
+    }
+    return false;
 }
 
 void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec)
@@ -470,17 +504,40 @@ void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec)
     uint64_t lo = a & ~(uint64_t)4095, hi = (a + n + 4095) & ~(uint64_t)4095;
     hao_crit_enter();
     pthread_mutex_lock(&xr_lock);
-    xr_cut(lo, hi);
-    if (exec) {
-        if (nxr == capxr) { capxr = capxr ? 2 * capxr : 16; xr = hao_alloc_check(realloc(xr, capxr * sizeof *xr), "guest executable ranges"); }
-        size_t k = 0;
-        while (k < nxr && xr[k].lo < lo) k++;
-        memmove(&xr[k + 1], &xr[k], (nxr - k) * sizeof *xr);
-        xr[k] = (xrange){lo, hi};
-        nxr++;
-    }
+    xr_cut(&execs, lo, hi);
+    if (exec) xr_add(&execs, lo, hi);
     pthread_mutex_unlock(&xr_lock);
     hao_crit_leave();
+    /* LOCAL: executable memory of the guest's own holds arm64 code: translated like an image's (macho.c) */
+    if (!exec) hao_gen_clear(lo, hi);
+    else if (!hao_image_for_addr(lo) && !hao_image_for_addr(hi - 1)) hao_gen_set(lo, hi);
+}
+
+/* LOCAL ADDITION: what the guest mapped itself (there: mapped, else given back), in whole guest pages. Everything else it
+ * holds came from the system on 4 KB pages: a host_processor_info answer, the memory of a message. The guest gives that
+ * back rounded up to the page it knows, 16 KB, and up to 12 KB behind the block, by then the memory of others, went with
+ * it (a browser died of it within seconds, at places that differed). Of a length that may have been rounded up, hao_guest_vm_giveback leaves what
+ * need not belong to the block: at worst 12 KB stay mapped. */
+void hao_guest_vm_placed(uint64_t a, uint64_t n, bool there)
+{
+    if (!n || a + n < a) return;
+    uint64_t lo = a & ~(uint64_t)4095, hi = (a + n + 4095) & ~(uint64_t)4095;
+    hao_crit_enter();
+    pthread_mutex_lock(&xr_lock);
+    xr_cut(&placed, lo, hi);
+    if (there) xr_add(&placed, lo, hi);
+    pthread_mutex_unlock(&xr_lock);
+    hao_crit_leave();
+}
+uint64_t hao_guest_vm_giveback(uint64_t a, uint64_t n)
+{
+    if (!n || n % HAO_GUEST_PAGE || !hao_guest_page_bigger() || hao_hostcpu_real()) return n;
+    hao_crit_enter();
+    pthread_mutex_lock(&xr_lock);
+    bool own = xr_has(&placed, a);
+    pthread_mutex_unlock(&xr_lock);
+    hao_crit_leave();
+    return own ? n : n - (HAO_GUEST_PAGE - (uint64_t)getpagesize());
 }
 
 bool hao_guest_exec_mapped(uint64_t a)
@@ -488,13 +545,7 @@ bool hao_guest_exec_mapped(uint64_t a)
     bool r = false;
     hao_crit_enter();
     pthread_mutex_lock(&xr_lock);
-    size_t lo = 0, hi = nxr;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (xr[mid].hi <= a) lo = mid + 1;
-        else if (xr[mid].lo > a) hi = mid;
-        else { r = true; break; }
-    }
+    r = xr_has(&execs, a);
     pthread_mutex_unlock(&xr_lock);
     hao_crit_leave();
     return r;
@@ -509,8 +560,8 @@ static bool guest_exec_overlap(uint64_t a, uint64_t n)
     bool r = false;
     hao_crit_enter();
     pthread_mutex_lock(&xr_lock);
-    for (size_t k = 0; k < nxr && xr[k].lo < a + n; k++)
-        if (xr[k].hi > a) { r = true; break; }
+    for (size_t k = 0; k < execs.n && execs.r[k].lo < a + n; k++)
+        if (execs.r[k].hi > a) { r = true; break; }
     pthread_mutex_unlock(&xr_lock);
     hao_crit_leave();
     return r;
@@ -529,16 +580,18 @@ bool hao_guest_vm_guarded(uint64_t a, uint64_t n, int prot, bool map)
  * 16 KiB boundary and covers whole 16 KiB pages, and arm64 code relies on it (PartitionAlloc trims an
  * over-sized reservation by at most alignment - 16 KiB; a 4 KiB-aligned base made its trim length
  * negative). On a 4 KiB host the guest's placed mappings get the arm64 kernel's alignment and length. */
-#define GUEST_PAGE 0x4000ull
-static bool guest_page_bigger(void)
-{
-    static int r = -1;
-    if (r < 0) r = getpagesize() < (int)GUEST_PAGE;
-    return r;
-}
+#define GUEST_PAGE ((uint64_t)HAO_GUEST_PAGE)
+#define guest_page_bigger hao_guest_page_bigger
+
+/* LOCAL: arm64 code never becomes executable for the host: native code that calls it faults into the NX
+ * path (runtime.c), which translates it. (PROT_EXEC alone still has to be readable for the translator.) */
+static int host_prot(int prot) { return prot & PROT_EXEC ? (prot & ~PROT_EXEC) | PROT_READ : prot; }
+static bool own_range(uint64_t a) { return !hao_image_for_addr(a); }
 
 static void *guest_mmap(uint64_t a, uint64_t n, int prot, int flags, int fd, off_t off)
 {
+    prot = host_prot(prot);
+    if (flags & MAP_JIT) flags &= ~MAP_JIT;   /* the host need not make it executable */
     uint64_t len = (n + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
     if ((flags & MAP_FIXED) || !n || len < n || !guest_page_bigger()) return mmap((void *)(uintptr_t)a, (size_t)n, prot, flags, fd, off);
     uint64_t slack = GUEST_PAGE - (uint64_t)getpagesize(), span = len + slack;
@@ -564,7 +617,36 @@ static void *guest_mmap(uint64_t a, uint64_t n, int prot, int flags, int fd, off
     }
     if (b > (uintptr_t)r) munmap(r, b - (uintptr_t)r);
     if ((uintptr_t)r + span > b + len) munmap((void *)(b + len), (uintptr_t)r + span - (b + len));
+    /* LOCAL ADDITION: behind a file's end its last page reads as zeros (LLVM counts on one for the end of a text), here
+     * only up to 4 KB. The rest of the guest's page gets zeros of its own, unless more than the file has was asked for:
+     * then the file is expected to grow into it. */
+    struct stat st;
+    int e = errno;
+    uint64_t hp = (uint64_t)getpagesize();
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && off >= 0 && st.st_size > off && n <= (uint64_t)(st.st_size - off)) {
+        uint64_t end = ((uint64_t)(st.st_size - off) + hp - 1) & ~(hp - 1);
+        if (end < len) mmap((void *)(b + end), (size_t)(len - end), prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    }
+    errno = e;
     return q;
+}
+
+/* LOCAL FIX: the guest installs an allocator (runtime.c hao_guest_zones_prepare) */
+void hao_guest_zones_prepare(const void *zone);
+void hao_guest_zones_scan(void);
+static void trap_zone_register(hao_thread *t, uint64_t arg)
+{
+    (void)arg;
+    hao_guest_zones_prepare((const void *)(uintptr_t)t->cpu.x[0]);
+    malloc_zone_register((malloc_zone_t *)(uintptr_t)t->cpu.x[0]);
+    hao_guest_zones_scan();
+}
+
+/* LOCAL: the guest wrote new code (x86 needs no invalidation; hao's translations do) */
+static void trap_icache(hao_thread *t, uint64_t arg)
+{
+    (void)arg;
+    hao_gen_changed(t->cpu.x[0], t->cpu.x[1]);
 }
 
 /* arg: 0 mmap, 1 mprotect, 2 munmap; the native call with the guest's arguments, then the note */
@@ -592,12 +674,14 @@ static void trap_vm(hao_thread *t, uint64_t which)
         if (p != MAP_FAILED) {
             int e = errno;
             uint64_t mapped = ((int)c->x[3] & MAP_FIXED) || !guest_page_bigger() ? n : (n + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
+            hao_guest_vm_placed((uint64_t)(uintptr_t)p, mapped, true);
             hao_guest_vm_note((uint64_t)(uintptr_t)p, mapped, (prot & PROT_EXEC) || ((int)c->x[3] & MAP_JIT));
             errno = e;
         }
         return;
     }
-    int r = which == 1 ? mprotect((void *)(uintptr_t)a, (size_t)n, prot) : munmap((void *)(uintptr_t)a, (size_t)n);
+    if (which == 2) n = hao_guest_vm_giveback(a, n);   /* LOCAL ADDITION */
+    int r = which == 1 ? mprotect((void *)(uintptr_t)a, (size_t)n, own_range(a) ? host_prot(prot) : prot) : munmap((void *)(uintptr_t)a, (size_t)n);
     c->x[0] = (uint64_t)(int64_t)r;
     if (r) {
         int e = errno;
@@ -608,9 +692,19 @@ static void trap_vm(hao_thread *t, uint64_t which)
     if (!r) {
         int e = errno;
         /* mprotect without PROT_EXEC leaves a MAP_JIT region's code the guest's own all the same */
+        if (which == 2) hao_guest_vm_placed(a, n, false);
         if (which == 2 || (prot & PROT_EXEC)) hao_guest_vm_note(a, n, which == 1);
         errno = e;
     }
+}
+
+/* LOCAL FIX: a thread's start routine is a function whether or not the image lists it (a Go program without
+ * symbols). Go starts threads with every signal blocked: a start that faults first would do so forever. */
+static void trap_pthread_create(hao_thread *t, uint64_t native)
+{
+    uint64_t *x = t->cpu.x;
+    if (hao_image_for_code(x[2])) x[2] = hao_thunk_for(x[2]);
+    hao_native_invoke(native ? (uint64_t)(uintptr_t)pthread_create_suspended_np : (uint64_t)(uintptr_t)pthread_create, &t->cpu, 0);
 }
 
 /* The ARM64 SDK uses flavor 18 for the ten-word LP64 basic result.
@@ -621,10 +715,14 @@ static void trap_task_info(hao_thread *t, uint64_t arg)
     enum { ARM_TASK_BASIC_INFO_LEGACY = 5, ARM_TASK_BASIC_INFO_64_2 = 18 };
     uint64_t *x = t->cpu.x;
     task_flavor_t flavor = (task_flavor_t)x[1];
+    uint64_t info = x[2];
     if (flavor == ARM_TASK_BASIC_INFO_64_2) flavor = TASK_BASIC_INFO_64;
     else if (flavor == ARM_TASK_BASIC_INFO_LEGACY) flavor = TASK_BASIC_INFO_32;
     x[0] = (uint32_t)task_info((task_name_t)x[0], flavor, (task_info_t)(uintptr_t)x[2],
                                (mach_msg_type_number_t *)(uintptr_t)x[3]);
+    /* LOCAL ADDITION: the page size of pagesize.c */
+    task_vm_info_t vm = (task_vm_info_t)(uintptr_t)info;
+    if (flavor == TASK_VM_INFO && !(uint32_t)x[0] && hao_guest_page_bigger() && !hao_hostcpu_real()) vm->page_size = HAO_GUEST_PAGE;
 }
 
 /* The Mach VM calls a guest makes on its own task: refused where they would change hao's executable
@@ -632,6 +730,39 @@ static void trap_task_info(hao_thread *t, uint64_t arg)
  * 64-bit and vm_ forms take the same arguments on arm64 and x86_64; arm64 passes those past the
  * eighth on the stack at their natural size (cur/max protections and inheritance 4 bytes each, the
  * remaps' cur/max pointers 8). */
+/* LOCAL ADDITION: a mapping the kernel places covers whole guest pages, whatever stands behind it: the guest gives it
+ * back rounded up to its page (Chromium's shared memory), and what lay in the rest of the last one, native memory
+ * perhaps, went with it. The whole is taken first, zero-filled, and the object mapped over its beginning. */
+static uint64_t guest_round(uint64_t n) { return (n + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1); }
+static bool leaves_a_rest(uint64_t n)
+{
+    uint64_t hp = (uint64_t)getpagesize();
+    return n && guest_round(n) > ((n + hp - 1) & ~(hp - 1));
+}
+static kern_return_t take_whole(mach_port_t task, mach_vm_address_t *addr, uint64_t n, uint64_t mask, int flags)
+{
+    return mach_vm_map(task, addr, guest_round(n), mask, flags & ~VM_FLAGS_OVERWRITE, MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_DEFAULT,
+                       VM_PROT_ALL, VM_INHERIT_DEFAULT);
+}
+#define OVER_IT(flags) (((flags) & ~(VM_FLAGS_ANYWHERE | VM_FLAGS_RANDOM_ADDR)) | VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)
+
+/* A memory object is made in whole guest pages, as the arm64 kernel makes it; where there is less, as asked. */
+static void trap_memory_entry(hao_thread *t, uint64_t arg)
+{
+    (void)arg;
+    uint64_t *x = t->cpu.x;
+    memory_object_size_t *sz = (memory_object_size_t *)(uintptr_t)x[1], asked = sz ? *sz : 0;
+    kern_return_t kr = KERN_FAILURE;
+    if (sz && (mach_port_t)x[0] == mach_task_self() && guest_page_bigger() && !(x[2] & (GUEST_PAGE - 1)) && leaves_a_rest(asked)) {
+        *sz = guest_round(asked);
+        kr = mach_make_memory_entry_64((vm_map_t)x[0], sz, x[2], (vm_prot_t)x[3], (mach_port_t *)(uintptr_t)x[4], (mem_entry_name_port_t)x[5]);
+        if (kr != KERN_SUCCESS) *sz = asked;
+    }
+    if (kr != KERN_SUCCESS)
+        kr = mach_make_memory_entry_64((vm_map_t)x[0], sz, x[2], (vm_prot_t)x[3], (mach_port_t *)(uintptr_t)x[4], (mem_entry_name_port_t)x[5]);
+    x[0] = (uint32_t)kr;
+}
+
 enum { MVM_PROTECT, MVM_DEALLOCATE, MVM_ALLOCATE, MVM_MAP, MVM_REMAP, MVM_REMAP_NEW };
 static void trap_mvm(hao_thread *t, uint64_t which)
 {
@@ -644,7 +775,7 @@ static void trap_mvm(hao_thread *t, uint64_t which)
     switch (which) {
     case MVM_PROTECT:
         if (self && hao_guest_vm_guarded(x[1], x[2], (int)x[4], false)) { kr = KERN_PROTECTION_FAILURE; break; }
-        kr = mach_vm_protect(task, x[1], x[2], (boolean_t)x[3], (vm_prot_t)x[4]);
+        kr = mach_vm_protect(task, x[1], x[2], (boolean_t)x[3], self && !(boolean_t)x[3] && own_range(x[1]) ? (vm_prot_t)host_prot((int)x[4]) : (vm_prot_t)x[4]);
         /* Raising the maximum alone does not make a page executable. As with
          * mprotect, removing execute permission retains generated-code ownership. */
         if (self && kr == KERN_SUCCESS && !(boolean_t)x[3] && (x[4] & VM_PROT_EXECUTE))
@@ -652,8 +783,14 @@ static void trap_mvm(hao_thread *t, uint64_t which)
         break;
     case MVM_DEALLOCATE:
         if (self && hao_guest_vm_guarded(x[1], x[2], 0, true)) { kr = KERN_PROTECTION_FAILURE; break; }
-        kr = mach_vm_deallocate(task, x[1], x[2]);
-        if (self && kr == KERN_SUCCESS) hao_guest_vm_note(x[1], x[2], false);
+    {
+        uint64_t n = self ? hao_guest_vm_giveback(x[1], x[2]) : x[2];   /* LOCAL ADDITION */
+        kr = mach_vm_deallocate(task, x[1], n);
+        if (self && kr == KERN_SUCCESS) {
+            hao_guest_vm_placed(x[1], n, false);
+            hao_guest_vm_note(x[1], n, false);
+        }
+    }
         break;
     case MVM_ALLOCATE: case MVM_MAP: default: {
         /* the address is read once, into hao's own storage: the value checked is the value used (another
@@ -678,8 +815,13 @@ static void trap_mvm(hao_thread *t, uint64_t which)
             int32_t cur, max;
             uint32_t inh;
             memcpy(&cur, sp, 4); memcpy(&max, sp + 4, 4); memcpy(&inh, sp + 8, 4);
-            kr = mach_vm_map(task, &addr, size, x[3] | mask, flags, (mem_entry_name_port_t)x[5], x[6], (boolean_t)x[7], cur, max, inh);
+            bool rest = place && leaves_a_rest(size);   /* LOCAL ADDITION */
+            if (rest && (kr = take_whole(task, &addr, size, x[3] | mask, flags)) != KERN_SUCCESS) break;
+            kr = mach_vm_map(task, &addr, size, rest ? 0 : x[3] | mask, rest ? OVER_IT(flags) : flags, (mem_entry_name_port_t)x[5], x[6],
+                             (boolean_t)x[7], cur, max, inh);
+            if (rest && kr != KERN_SUCCESS) mach_vm_deallocate(task, addr, guest_round(size));
             exec = (cur & VM_PROT_EXECUTE) != 0;
+            if (self && exec && kr == KERN_SUCCESS) mach_vm_protect(task, addr, size, FALSE, host_prot(cur));
         } else {   /* remap, remap_new */
             uint64_t curp, maxp;
             uint32_t inh;
@@ -691,12 +833,20 @@ static void trap_mvm(hao_thread *t, uint64_t which)
                 break;
             }
             vm_prot_t *cp = (vm_prot_t *)(uintptr_t)curp, *mp = (vm_prot_t *)(uintptr_t)maxp;
-            bool owned = (mach_port_t)x[5] == mach_task_self() && guest_exec_overlap(x[6], x[2]);
-            kr = which == MVM_REMAP ? mach_vm_remap(task, &addr, x[2], x[3] | mask, flags, (vm_map_t)x[5], x[6], (boolean_t)x[7], cp, mp, inh)
-                                    : mach_vm_remap_new(task, &addr, x[2], x[3] | mask, flags, (vm_map_read_t)x[5], x[6], (boolean_t)x[7], cp, mp, inh);
+            bool owned = (mach_port_t)x[5] == mach_task_self() && (guest_exec_overlap(x[6], x[2]) || hao_image_for_code(x[6]) || hao_image_for_code(x[6] + x[2] - 4));   /* or a view of an image's code */
+            /* LOCAL ADDITION (a view that starts inside a page returns that place: left alone) */
+            bool rest = place && leaves_a_rest(x[2]) && !(x[6] & ((uint64_t)getpagesize() - 1));
+            if (rest && (kr = take_whole(task, &addr, x[2], x[3] | mask, flags)) != KERN_SUCCESS) break;
+            uint64_t m = rest ? 0 : x[3] | mask;
+            int fl = rest ? OVER_IT(flags) : flags;
+            kr = which == MVM_REMAP ? mach_vm_remap(task, &addr, x[2], m, fl, (vm_map_t)x[5], x[6], (boolean_t)x[7], cp, mp, inh)
+                                    : mach_vm_remap_new(task, &addr, x[2], m, fl, (vm_map_read_t)x[5], x[6], (boolean_t)x[7], cp, mp, inh);
+            if (rest && kr != KERN_SUCCESS) mach_vm_deallocate(task, addr, guest_round(x[2]));
             if (kr == KERN_SUCCESS) exec = owned || (cp && (*cp & VM_PROT_EXECUTE));
+            if (self && kr == KERN_SUCCESS && cp && (*cp & VM_PROT_EXECUTE)) mach_vm_protect(task, addr, x[2], FALSE, host_prot(*cp));
         }
         if (kr == KERN_SUCCESS) {
+            if (self) hao_guest_vm_placed(addr, place ? guest_round(size) : size, true);
             if (self) hao_guest_vm_note(addr, size, exec);
             memcpy(ga, &addr, sizeof addr);
         }
@@ -1053,6 +1203,26 @@ static void trap_macho_main(hao_thread *t, uint64_t kind)
         break;
     }
 }
+/* LOCAL FIX: getsegmentdata(main, "__PAGEZERO", &size). JavaScriptCore asks this to learn how much memory at
+ * address 0 is surely unmapped: the size if the result is NULL, else one page, which is 16 KiB on an arm64
+ * kernel and 4 KiB here. Below 16 KiB it refuses its ahead-of-time compiled code, and a program built that way
+ * (Claude Code) stops. The space is unmapped here too (the Intel main program has a 4 GiB __PAGEZERO), so the
+ * question gets the answer that leads to the arm64 result: NULL and one arm64 page. */
+static void trap_segmentdata(hao_thread *t, uint64_t arg)
+{
+    (void)arg;
+    uint64_t *x = t->cpu.x;
+    const struct mach_header_64 *mh = (const void *)(uintptr_t)x[0];
+    const char *name = (const char *)(uintptr_t)x[1];
+    unsigned long *size = (unsigned long *)(uintptr_t)x[2];
+    if (guest_page_bigger() && hao_main_image && (uint64_t)(uintptr_t)mh == hao_main_image->base && !strncmp(name, "__PAGEZERO", 16) &&
+        guest_seg(mh, name) && guest_seg(mh, name)->vmsize >= GUEST_PAGE) {
+        *size = GUEST_PAGE;
+        x[0] = 0;
+        return;
+    }
+    x[0] = (uint64_t)(uintptr_t)getsegmentdata(mh, name, size);
+}
 #pragma clang diagnostic pop
 
 /* TLV: descriptors are {thunk, key, offset}. */
@@ -1131,7 +1301,13 @@ bool hao_interpose_abi_repair(const char *name)
     return false;
 }
 
+void hao_trap_vt_set(hao_thread *t, uint64_t arg);       /* LOCAL ADDITION: videoquality.c */
+void hao_trap_vt_set_all(hao_thread *t, uint64_t arg);
+void hao_trap_code_check(hao_thread *t, uint64_t arg);   /* LOCAL ADDITION: app_update.c */
+
 static const struct { const char *name; hao_trap_fn fn; uint64_t arg; } fixed[] = {
+    {"_VTSessionSetProperty", hao_trap_vt_set, 0}, {"_VTSessionSetProperties", hao_trap_vt_set_all, 0},   /* LOCAL ADDITION */
+    {"_SecStaticCodeCheckValidity", hao_trap_code_check, 0}, {"_SecStaticCodeCheckValidityWithErrors", hao_trap_code_check, 1},   /* LOCAL ADDITION */
     {"_setjmp", trap_setjmp, 1}, {"__setjmp", trap_setjmp, 0}, {"_sigsetjmp", trap_setjmp, 2},
     {"_longjmp", trap_longjmp, 1}, {"__longjmp", trap_longjmp, 0}, {"_siglongjmp", trap_longjmp, 1},
     {"__Unwind_Resume", hao_eh_trap_resume, 0},
@@ -1154,6 +1330,7 @@ static const struct { const char *name; hao_trap_fn fn; uint64_t arg; } fixed[] 
     {"_dyld_image_path_containing_address", trap_dyld_main, DY_PATH_AT},
     {"_dyld_image_header_containing_address", trap_dyld_main, DY_HEADER_AT},
     {"_getsectbyname", trap_macho_main, MO_SECTBYNAME}, {"_getsegbyname", trap_macho_main, MO_SEGBYNAME},
+    {"_getsegmentdata", trap_segmentdata, 0},
     {"_getsectdata", trap_macho_main, MO_SECTDATA}, {"_get_end", trap_macho_main, MO_END},
     {"_get_etext", trap_macho_main, MO_ETEXT}, {"_get_edata", trap_macho_main, MO_EDATA},
     {"_sandbox_check_by_audit_token", trap_sbx_check_token, 0},
@@ -1164,13 +1341,18 @@ static const struct { const char *name; hao_trap_fn fn; uint64_t arg; } fixed[] 
     {"_xo_warn", trap_xo_err, 2}, {"_xo_warnx", trap_xo_err, 0}, {"_xo_warn_c", trap_xo_err, 2 | 4},
     {"_execl", trap_execl, 0}, {"_execle", trap_execl, 1}, {"_execlp", trap_execl, 2},
     {"_vfork", trap_vfork, 0},
+    {"_fork", trap_vfork, 0},   /* LOCAL FIX: called directly from translated code, the child returned into code an Intel fork child cannot run */
+    {"_pthread_create", trap_pthread_create, 0}, {"_pthread_create_suspended_np", trap_pthread_create, 1},
     {"_task_info", trap_task_info, 0},
+    {"_sys_icache_invalidate", trap_icache, 0},   /* LOCAL */
+    {"_malloc_zone_register", trap_zone_register, 0},   /* LOCAL FIX */
     {"_mmap", trap_vm, 0}, {"_mprotect", trap_vm, 1}, {"_munmap", trap_vm, 2},
     {"_mach_vm_protect", trap_mvm, MVM_PROTECT}, {"_vm_protect", trap_mvm, MVM_PROTECT},
     {"_mach_vm_deallocate", trap_mvm, MVM_DEALLOCATE}, {"_vm_deallocate", trap_mvm, MVM_DEALLOCATE},
     {"_mach_vm_allocate", trap_mvm, MVM_ALLOCATE}, {"_vm_allocate", trap_mvm, MVM_ALLOCATE},
     {"_mach_vm_map", trap_mvm, MVM_MAP}, {"_vm_map", trap_mvm, MVM_MAP},
     {"_mach_vm_remap", trap_mvm, MVM_REMAP}, {"_vm_remap", trap_mvm, MVM_REMAP},
+    {"_mach_make_memory_entry_64", trap_memory_entry, 0}, {"_mach_make_memory_entry", trap_memory_entry, 0},   /* LOCAL ADDITION */
     {"_mach_vm_remap_new", trap_mvm, MVM_REMAP_NEW}, {"_vm_remap_new", trap_mvm, MVM_REMAP_NEW},
     /* AddressSanitizer's report entries (trap_asan_report) */
     {"___asan_report_load1", trap_asan_report, 1}, {"___asan_report_load1_noabort", trap_asan_report, 1 | AR_NOABORT}, {"___asan_report_exp_load1", trap_asan_report, 1 | AR_EXP},
@@ -1304,6 +1486,7 @@ static const struct {
     {hao_libm_interpose, hao_libm_interpose_names},
     {hao_ioreg_interpose, hao_ioreg_interpose_names},
     {hao_hostcpu_interpose, hao_hostcpu_interpose_names},
+    {hao_pagesize_interpose, hao_pagesize_interpose_names},   /* LOCAL ADDITION */
     {hao_machthread_interpose, hao_machthread_interpose_names},
     {hao_apilayout_interpose, hao_apilayout_interpose_names},
     {hao_swiftmeta_interpose, hao_swiftmeta_interpose_names},

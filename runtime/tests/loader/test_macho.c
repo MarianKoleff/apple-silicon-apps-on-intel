@@ -24,6 +24,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* LOCAL: macho.c drops translations of code that goes away; there are none here */
+void hao_jit_drop(uint64_t lo, uint64_t hi, bool known) { }
+void hao_oom(const char *what) { fprintf(stderr, "out of memory: %s\n", what); abort(); }
+
 static int fails, passes;
 static char scratch[1024], corpus[1024];
 
@@ -207,7 +211,9 @@ static void legacy_tests(void)
     legacy_case("length-terminated final rebase action",bounded_rebase,sizeof bounded_rebase,0,NULL,0,2,0);
     BAD("trailing rebase state without DONE",0,"missing DONE",0x11,0x21,0,0x51,0x40);
     BAD("trailing zero-count rebase without DONE",0,"missing DONE",0x11,0x21,0,0x51,0x50);
-    BAD("bind without DONE",1,"missing DONE",0x30,0x40,'_','u',0,0x51,0x71,0,0x90);
+    static const uint8_t bounded_bind[]={0x30,0x40,'_','u',0,0x51,0x71,0,0x90};   /* LOCAL: accepted, as by dyld */
+    legacy_case("length-terminated final bind action",bounded_bind,sizeof bounded_bind,1,NULL,0x12340300,0,1);
+    BAD("trailing bind state without DONE",1,"missing DONE",0x30,0x40,'_','u',0,0x51,0x71,0,0x90,0x51);
     BAD("lazy record state reset",3,"segment not mapped",0x30,0x40,'_','u',0,0x71,0,0x90,0,0x90,0);
     BAD("nonzero trailing bytes",0,"after DONE",0,0x11);
     BAD("count bomb",0,"count exceeds",0x11,0x21,0,0x60,0xff,0xff,0xff,0xff,0x7f,0);

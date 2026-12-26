@@ -2,6 +2,7 @@
  * hao — run an arm64/arm64e Mach-O on x86_64 with native x86_64 libraries.
  *   hao [-v] [--interp] PROGRAM [ARGS...]
  */
+#include "../include/hao/app_move.h"   /* LOCAL ADDITION */
 #include "hao/runtime.h"
 #include "hao/defs.h"
 #include "spawn_pref.h"
@@ -11,6 +12,7 @@
 #include "hao/bridge.h"
 #include "hao/cpufeat.h"
 #include "hao/execfd.h"
+#include <limits.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <cpuid.h>
 #include <crt_externs.h>
@@ -1028,6 +1030,7 @@ int hao_cli_main(int argc, char **argv, char **envp)
      * narrowly scoped JavaScriptCore policy before run_guest loads actool or
      * ibtoold and their image graphs. */
     hao_asset_tool_jsc_policy(guest_path);
+    if (hao_env_tier() == HAO_ENV_OPEN && getenv("HAO_AHEAD")) hao_ahead_open(guest_path, argc, argv);      /* LOCAL: tests */
     return run_guest(guest_path, fd, NULL, NULL, HAO_ENTRY_CLI, argc, argv, envp);
 }
 
@@ -1149,8 +1152,49 @@ static void hao_asset_tool_jsc_policy(const char *argv0)
                 name, strcmp(setting, "0") == 0 ? "disabled" : "enabled", setting, setting);
 }
 
+/* LOCAL ADDITION (Hao App Converter): Hao cannot run ARM code generated at run
+ * time, so V8 must interpret. If the converter left a file named
+ * electron-jitless beside the bundled libhao, every Electron child process gets
+ * the flag; Electron itself does not hand it to utility processes. */
+int hao_self_main(int argc, char **argv, char **envp, char **apple);
+static void electron_jitless(int *argc, char ***argv, char **envp)
+{
+    Dl_info di;
+    char mark[PATH_MAX];
+    if (!dladdr((void *)&hao_self_main, &di) || !di.dli_fname) return;
+    const char *slash = strrchr(di.dli_fname, '/');
+    if (!slash || snprintf(mark, sizeof mark, "%.*s/electron-jitless", (int)(slash - di.dli_fname), di.dli_fname) >= (int)sizeof mark ||
+        access(mark, F_OK) != 0)
+        return;
+    bool node = false, child = false;
+    for (char **e = envp; e && *e; e++) node |= !strncmp(*e, "ELECTRON_RUN_AS_NODE=", 21) && (*e)[21];
+    for (int i = 1; i < *argc; i++) {
+        if (!strncmp((*argv)[i], "--js-flags", 10) || !strcmp((*argv)[i], "--jitless")) return;
+        child |= !strncmp((*argv)[i], "--type=", 7);
+    }
+    if (!node && !child) {
+        /* the app's own main program (beside the runtime folder), however it was started; not its other tools */
+        char exe[PATH_MAX], real[PATH_MAX], dir[PATH_MAX];
+        uint32_t n = sizeof exe;
+        if (_NSGetExecutablePath(exe, &n) || !realpath(exe, real) || !realpath(mark, dir)) return;
+        for (int k = 0; k < 2; k++) { char *c = strrchr(dir, '/'); if (!c) return; *c = 0; }
+        char *c = strrchr(real, '/');
+        if (!c) return;
+        *c = 0;
+        if (strcmp(real, dir)) return;
+    }
+    char **v = calloc((size_t)*argc + 2, sizeof *v);
+    if (!v) return;
+    v[0] = (*argv)[0];
+    v[1] = node ? "--jitless" : "--js-flags=--jitless";
+    for (int i = 1; i < *argc; i++) v[i + 1] = (*argv)[i];
+    *argv = v;
+    ++*argc;
+}
+
 int hao_self_main(int argc, char **argv, char **envp, char **apple)
 {
+    electron_jitless(&argc, &argv, envp);
     char exe[1100], vpath[MAXPATHLEN], self[64];
     hao_asset_tool_jsc_policy(argc > 0 && argv ? argv[0] : NULL);
     hao_phase_mark();
@@ -1274,6 +1318,7 @@ int hao_self_main(int argc, char **argv, char **envp, char **apple)
         }
     }
     hao_guest_switches_for(&sl->sig);
+    hao_ahead_open(vpath[0] ? vpath : exe, argc, argv);   /* LOCAL (ahead.inc): before the program can enter a sandbox */
     if (!bytes) hao_slice_hand(sl);
     return run_guest(exe, fd, bytes ? sl : NULL, bytes ? canonical : NULL, HAO_ENTRY_EMBEDDED, argc, argv, envp);
 }
@@ -1392,6 +1437,7 @@ static int run_guest(const char *path, int fd, hao_slice *mapped, const char *ma
         (void (*)(int (*)(const void *), int (*)(const void *, size_t)))dlsym(RTLD_DEFAULT, "hao_identity_oslog_hook");
     if (oslog_hook) oslog_hook(oslog_is_guest, oslog_immutable);
     if (!hao_companions_active() && !hao_app_domain_root[0]) hao_native_bundles_init();
+    hao_app_update_init();   /* LOCAL ADDITION: src/app_update.c */
     if (hao_verbose)
         fprintf(stderr, "hao: loaded %s at %#llx (slide %#llx): %llu rebases, %llu binds, %llu auth, %llu unresolved\n",
                 path, (unsigned long long)img->base, (unsigned long long)img->slide, (unsigned long long)img->n_rebase,

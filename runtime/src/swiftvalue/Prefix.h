@@ -3,6 +3,8 @@
 #define common_objc_reference_type hao_sv_common_objc_reference_type
 #define common_objc_reference_value hao_sv_common_objc_reference_value
 #define discover_empty_plan hao_sv_discover_empty_plan
+#define pointer_nil_word hao_sv_pointer_nil_word
+#define nil_receiver_bits hao_sv_nil_receiver_bits
 #define initialize_empty hao_sv_initialize_empty
 #define collect_empty_patches hao_sv_collect_empty_patches
 #define collect_empty_patches_detail hao_sv_collect_empty_patches_detail

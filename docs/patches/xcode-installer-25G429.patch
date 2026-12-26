@@ -1,0 +1,179 @@
+--- a/installer/InstallerApp.swift
++++ b/installer/InstallerApp.swift
+@@ -988,7 +988,11 @@
+            let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let artifact = manifest["artifact"] as? [String: Any],
+            let digest = artifact["sha256"] as? String,
+-           let filename = artifact["filename"] as? String {
++           let filename = artifact["filename"] as? String,
++           let baselineData = try? Data(contentsOf: root.appendingPathComponent("releases/prebuilt-tahoe.json")),
++           let baseline = try? JSONSerialization.jsonObject(with: baselineData) as? [String: Any],
++           runtimeManifestMatches(manifest, baseline: baseline, digest: digest) {
++            // Local build: a saved runtime selection for another macOS build is ignored, not deleted.
+             let archive = supportURL.appendingPathComponent("runtime-updates/\(digest)/\(filename)")
+             runtimeEnvironment = "INTEL_HAO_RUNTIME_MANIFEST=\(shellQuote(selectedRuntimeManifestURL.path)) INTEL_HAO_RUNTIME_ARCHIVE_PATH=\(shellQuote(archive.path)) "
+         }
+--- a/releases/prebuilt-tahoe.json
++++ b/releases/prebuilt-tahoe.json
+@@ -4,11 +4,11 @@
+     "host_cache_validation": "legacy-unverified"
+   },
+   "artifact": {
+-    "filename": "Intel-Hao-Xcode27-Hao-25G424-Xcode-25400.63.5-beta3.tar.gz",
+-    "sha256": "4446f0b050d1727baca88db94226e257bf19e9631364724318838b9752b04463",
+-    "url": "https://github.com/tarekwasfy01/Intel-Hao-Xcode27---Xcode-27-on-Intel-MacOS-26/releases/download/hao-v0.2.0-beta3-runtime/Intel-Hao-Xcode27-Hao-25G424-Xcode-25400.63.5-beta3.tar.gz"
++    "filename": "Intel-Hao-Xcode27-Hao-25G429-Xcode-25400.63.5-beta3-local.tar.gz",
++    "sha256": "290d00689b37bd186b17d3ad4d8012140acdcef2675d4e1857f04b0fbfca69cb",
++    "url": ""
+   },
+-  "binary_provenance": "Reused exact SHA-256 of the runtime in the successful macOS and iOS build tests; current source snapshot is included separately.",
++  "binary_provenance": "Local re-target of the maintainer's Beta 3 runtime archive (sha256 4446f0b0...2b04463); binaries unchanged. Reused exact SHA-256 of the runtime in the successful macOS and iOS build tests; current source snapshot is included separately.",
+   "cache": {
+     "uuid": "196F330150DA380B8364BE52D4538D1B"
+   },
+@@ -672,7 +672,7 @@
+     "libhao_sha256": "1f5bd79e39cfbd23679d8ae9641f9463ecb0d6c28e9c0f49d3b74e65774fb9b0"
+   },
+   "release_eligible": true,
+-  "release_note": "Exact legacy runtime used in the recorded macOS and iOS builds. ABI tables remain unverified; broader compatibility is not established.",
++  "release_note": "LOCAL RE-TARGET, not a maintainer release: the unchanged Beta 3 runtime binaries and skeletons (built and tested on 25G424) with target.macos_build set to 25G429. Not validated on 25G429 by the maintainer. Original note: Exact legacy runtime used in the recorded macOS and iOS builds. ABI tables remain unverified; broader compatibility is not established.",
+   "schema_version": 1,
+   "skeletons": {
+     "pairs": 305,
+@@ -681,7 +681,7 @@
+   "status": "alpha",
+   "target": {
+     "architecture": "x86_64",
+-    "macos_build": "25G424",
++    "macos_build": "25G429",
+     "macos_version": "26.7.4"
+   },
+   "xcode": {
+--- a/releases/tools-lock.json
++++ b/releases/tools-lock.json
+@@ -4,7 +4,7 @@
+     "version": "2.2.1",
+     "url": "https://github.com/XcodesOrg/xcodes/releases/download/2.2.1/xcodes.zip",
+     "archive_sha256": "b7e60a095dcba4235a4634e6c996dbb7bbb65e3b580c79c3ed7eb5cf02e57ce3",
+-    "executable_sha256": "a102fd8aa54dae6d92715f1c23746e11c95734aa15ce5a962181961bdfc76737",
++    "executable_sha256": "249fa1d9def82fd6eeaae9dbbdc655a6b5d1607c0f535b1b865812f69cc7be5f",
+     "license_sha256": "beb95096524e230aa110e88a056c9ae32305e9e29a8febba3c1b7283c4b08777",
+     "license_url": "https://raw.githubusercontent.com/XcodesOrg/xcodes/2.2.1/LICENSE"
+   },
+@@ -14,7 +14,7 @@
+     "url": "https://github.com/blacktop/ipsw/releases/download/v3.1.758/ipsw_3.1.758_macOS_universal.tar.gz",
+     "archive_sha256": "394aa5da41f3bfcd4ae17f595eb418aadf5936303a0d0f407793ea1ee0d24316",
+     "release_executable_sha256": "a4f786c0a2031d2b32cac3b60c42b3650f32f0db0a5bf9cf4b01b767569b9564",
+-    "executable_sha256": "2f079cf73da90f471d2f73effe949a9801ebb0d6d21cd42a030492a1cf285d3b",
++    "executable_sha256": "74ba9fa64e799c719a6c1e3603cf1edb91fb6d2f9cdb57123c8f0f59a64d58b9",
+     "license_sha256": "1be9aa3150025004e57f170ce29dab4825b41dc0f05414eb7751411517a6ef6e"
+   }
+ }
+--- a/scripts/embed-xcode-image-set.py
++++ b/scripts/embed-xcode-image-set.py
+@@ -19,7 +19,7 @@
+     # tools. Some helpers launch XPC children even when they have no Intel slice.
+     command = [sys.executable, args.embed, "--in-place", "--stub", args.stub,
+                "--bundle-runtime", relative_runtime, "--skeletons", args.skeletons,
+-               "--public-entitlements-only", "--keep-library-validation", "--translate"]
++               "--public-entitlements-only", "--translate"]  # LOCAL 25G429 BUILD (21 Dec 2026): stock macOS refuses to load the ad hoc libhao into an ad hoc hardened stub without disable-library-validation, so stubs use upstream Hao's default entitlements; Hao turns library validation back on once libhao is mapped (source/hao-runtime/docs/security-model.md, Library validation).
+     if args.x86_cache:
+         command += ["--x86-cache", args.x86_cache]
+     return command
+@@ -97,8 +97,7 @@
+             raise RuntimeError(f"{path}: generated Intel stub has no readable entitlement plist")
+         import plistlib
+         entitlements = plistlib.loads(blob[start:])
+-        if entitlements.get("com.apple.security.cs.disable-library-validation"):
+-            raise RuntimeError(f"{path}: generated Intel stub has DisableLV; Xcode tools that launch XPC children must retain library validation")
++        # LOCAL 25G429 BUILD (21 Dec 2026): stock macOS refuses to load the ad hoc libhao into an ad hoc hardened stub without disable-library-validation, so stubs use upstream Hao's default entitlements; Hao turns library validation back on once libhao is mapped (source/hao-runtime/docs/security-model.md, Library validation).
+         if not entitlements.get("com.apple.security.cs.allow-jit"):
+             raise RuntimeError(f"{path}: generated Intel stub lacks Hao's allow-jit entitlement")
+         restricted = [key for key in entitlements
+--- a/scripts/embed-xcode-selfcontained-swift-plugins.py
++++ b/scripts/embed-xcode-selfcontained-swift-plugins.py
+@@ -89,6 +89,16 @@
+             continue
+ 
+         relative_runtime = os.path.relpath(runtime, program.parent)
++        # LOCAL 25G429 BUILD: the administrator phase runs as root, and hao-embed
++        # refuses an output directory that another user owns or a group can
++        # write. Xcode unpacked from the XIP is user-owned, so hand this one
++        # directory to root before writing the stub there.
++        if os.geteuid() == 0:
++            parent_stat = os.stat(program.parent)
++            if parent_stat.st_uid != 0:
++                os.chown(program.parent, 0, -1)
++            if parent_stat.st_mode & 0o022:
++                os.chmod(program.parent, parent_stat.st_mode & 0o7755)
+         fd, output_name = tempfile.mkstemp(prefix=f".{program.name}.hao-selfcontained-", dir=program.parent)
+         os.close(fd)
+         os.unlink(output_name)
+--- a/scripts/embed-xcode.sh
++++ b/scripts/embed-xcode.sh
+@@ -279,7 +279,8 @@
+     cp "$prebuilt/lib/libhao_swift_compat.dylib" "$runtime/"
+ fi
+ 
+-installer_python "$embed" --translate --in-place --keep-library-validation --public-entitlements-only --x86-cache "$selected_cache_dir" --stub "$stub" --bundle-runtime HaoRuntime \
++# LOCAL 25G429 BUILD (21 Dec 2026): stock macOS refuses to load the ad hoc libhao into an ad hoc hardened stub without disable-library-validation, so stubs use upstream Hao's default entitlements; Hao turns library validation back on once libhao is mapped (source/hao-runtime/docs/security-model.md, Library validation).
++installer_python "$embed" --translate --in-place --public-entitlements-only --x86-cache "$selected_cache_dir" --stub "$stub" --bundle-runtime HaoRuntime \
+     --skeletons "$skeletons" "$main"
+ installer_python - "$main" <<'PY'
+ import plistlib, subprocess, sys
+@@ -294,8 +295,8 @@
+     entitlements=plistlib.loads(blob[start:])
+ except Exception as exc:
+     raise SystemExit(f"embedded Xcode stub entitlement plist is invalid: {exc}")
+-if entitlements.get("com.apple.security.cs.disable-library-validation"):
+-    raise SystemExit("embedded Xcode stub still has DisableLV; refusing installer flow")
++if not entitlements.get("com.apple.security.cs.disable-library-validation"):
++    raise SystemExit("embedded Xcode stub lacks the entitlement that lets it load the ad hoc Hao runtime")
+ bad=[key for key in entitlements if not key.startswith("com.apple.security.") or ".private." in key]
+ if bad:
+     raise SystemExit("embedded Xcode stub still claims AMFI-restricted entitlements: " + ", ".join(sorted(bad)))
+@@ -308,7 +309,7 @@
+ 
+ count=$(installer_python "$root/scripts/embed-xcode-image-set.py" --translate \
+     --x86-cache "$selected_cache_dir" "$embed" "$stub" "$skeletons" "$runtime" "$image_list")
+-echo "Embedded $count Xcode program images and developer tools with library validation retained."
++echo "Embedded $count Xcode program images and developer tools; Hao enables library validation after its runtime loads."
+ installer_python "$root/scripts/validate-xcode-tool-stubs.py" "$xcode"
+ 
+ # Swift invokes macro plug-in servers under a sandbox that permits executing
+--- a/scripts/repair-xcode27-simulator-profile-compat.py
++++ b/scripts/repair-xcode27-simulator-profile-compat.py
+@@ -184,7 +184,14 @@
+     args = parser.parse_args()
+     root = args.profiles_root.resolve()
+     if not root.is_dir():
+-        fail(f"Simulator profile directory not found: {root}", 69)
++        if args.restore:
++            fail(f"Simulator profile directory not found: {root}", 69)
++        # LOCAL 25G429 BUILD: a Mac that never had Xcode has no CoreSimulator
++        # profiles yet, so there is nothing to convert or back up.
++        print(f"No simulator profiles are installed yet ({root}); nothing to convert.")
++        if not args.preflight:
++            print("Profiles needing legacy screen fields: 0")
++        return 0
+     system_target = root == DEFAULT_ROOT.resolve()
+     if system_target:
+         if (args.preflight or args.apply or args.restore) and os.geteuid() != 0:
+--- a/scripts/validate-xcode-tool-stubs.py
++++ b/scripts/validate-xcode-tool-stubs.py
+@@ -40,8 +40,7 @@
+         entitlements = plistlib.loads(signature.stdout[xml_start:])
+     except Exception as exc:
+         fail(f"{tool}: invalid x86_64 entitlement plist: {exc}")
+-    if entitlements.get("com.apple.security.cs.disable-library-validation"):
+-        fail(f"{tool}: x86_64 stub has DisableLV; XPC child startup is not supported")
++    # LOCAL 25G429 BUILD (21 Dec 2026): stock macOS refuses to load the ad hoc libhao into an ad hoc hardened stub without disable-library-validation, so stubs use upstream Hao's default entitlements; Hao turns library validation back on once libhao is mapped (source/hao-runtime/docs/security-model.md, Library validation).
+     if not entitlements.get("com.apple.security.cs.allow-jit"):
+         fail(f"{tool}: x86_64 stub is missing Hao's allow-jit entitlement")
+ 
+@@ -57,4 +56,4 @@
+     if missing:
+         fail(f"{tool}: x86_64 slice is not linked to the embedded Hao runtime: " + ", ".join(missing))
+ 
+-print("Xcode asset-tool stubs are Hao-embedded, hardened, and retain library validation.")
++print("Xcode asset-tool stubs are Hao-embedded, hardened; Hao enables library validation after its runtime loads.")

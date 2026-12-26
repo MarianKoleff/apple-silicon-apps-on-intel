@@ -12,6 +12,7 @@
  * take its syscall or generic path.
  */
 #include "hao/runtime.h"
+#include "hao/bridge.h"
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <stdint.h>
@@ -44,20 +45,21 @@ static uint64_t sysctl64(const char *name, uint64_t dflt)
 static void fill(uint8_t *p)
 {
     unsigned ncpu = (unsigned)sysctl64("hw.ncpu", 1);
+    const uint8_t shift = hao_guest_page_bigger() && !hao_hostcpu_real() ? 14 : 12;   /* LOCAL ADDITION: pagesize.c */
     memcpy(p + 0x000, "commpage 64-bit", 16);                  /* _COMM_PAGE_SIGNATURE */
     put64(p, 0x010, 0);                                        /* _COMM_PAGE_CPU_CAPABILITIES64: no optional arm features */
     put16(p, 0x01E, 3);                                        /* _COMM_PAGE_VERSION (_COMM_PAGE_THIS_VERSION) */
     put32(p, 0x020, 0);                                        /* _COMM_PAGE_CPU_CAPABILITIES */
     put8(p, 0x022, (uint8_t)ncpu);                             /* _COMM_PAGE_NCPUS */
-    put8(p, 0x024, 12);                                        /* _COMM_PAGE_USER_PAGE_SHIFT_32 (RO) / _LEGACY */
-    put8(p, 0x025, 12);                                        /* _COMM_PAGE_USER_PAGE_SHIFT_64: x86_64 pages are 4 KiB */
+    put8(p, 0x024, shift);                                      /* _COMM_PAGE_USER_PAGE_SHIFT_32 (RO) / _LEGACY */
+    put8(p, 0x025, shift);                                      /* _COMM_PAGE_USER_PAGE_SHIFT_64: as the guest is told */
     put16(p, 0x026, (uint16_t)sysctl64("hw.cachelinesize", 64)); /* _COMM_PAGE_CACHE_LINESIZE */
     put8(p, 0x02F, 1);                                         /* _COMM_PAGE_CPU_CLUSTERS */
     put32(p, 0x030, 0);                                        /* _COMM_PAGE_MEMORY_PRESSURE */
     put8(p, 0x034, (uint8_t)sysctl64("hw.activecpu", ncpu));   /* _COMM_PAGE_ACTIVE_CPUS */
     put8(p, 0x035, (uint8_t)sysctl64("hw.physicalcpu_max", ncpu)); /* _COMM_PAGE_PHYSICAL_CPUS */
     put8(p, 0x036, (uint8_t)sysctl64("hw.logicalcpu_max", ncpu));  /* _COMM_PAGE_LOGICAL_CPUS */
-    put8(p, 0x037, 12);                                        /* _COMM_PAGE_KERNEL_PAGE_SHIFT (RO) / _LEGACY */
+    put8(p, 0x037, shift);                                      /* _COMM_PAGE_KERNEL_PAGE_SHIFT (RO) / _LEGACY */
     put64(p, 0x038, sysctl64("hw.memsize", 0));                /* _COMM_PAGE_MEMORY_SIZE */
     put32(p, 0x080, 0);                                        /* _COMM_PAGE_CPUFAMILY: unknown -> generic code */
     put32(p, 0x084, 0);                                        /* _COMM_PAGE_DEV_FIRM (RO) / _LEGACY: production */

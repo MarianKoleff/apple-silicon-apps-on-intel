@@ -69,6 +69,7 @@
  * This file depends only on libc (CommonCrypto is libSystem's): the loader
  * unit tests and fuzzers link it with macho.c.
  */
+#include "hao/parallel.h"
 #include "hao/macho.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
@@ -77,7 +78,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <crt_externs.h>
+#include <mach-o/fat.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
@@ -437,6 +440,79 @@ static const char *unsealed_use(const uint8_t *cmds, uint32_t ncmds, uint64_t li
  * built from, so the pages hashed here are the pages that run. *bad_exec
  * (may be NULL) is set when a page that does not match its hash overlaps
  * one of the nexec ranges (an executable segment). */
+/* LOCAL: SHA-256 of eight equal pages at once (AVX2). The pages of a CodeDirectory are hashed each on its own, and a
+ * library of 250 MB is checked whole in every process that loads it: this makes the same check four to five times shorter. */
+#include <immintrin.h>
+#include "hao/cpufeat.h"
+static const uint32_t K256[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+__attribute__((target("avx2"))) static void sha256_x8(const uint8_t *p, size_t page, uint8_t out[8][32])
+{
+#define ROR(x, n) _mm256_or_si256(_mm256_srli_epi32(x, n), _mm256_slli_epi32(x, 32 - (n)))
+#define X3(a, b, c) _mm256_xor_si256(_mm256_xor_si256(a, b), c)
+#define ADD _mm256_add_epi32
+    static const uint32_t h0[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    const __m256i swap = _mm256_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12,3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
+    __m256i s[8], w[16];
+    for (int k = 0; k < 8; k++) s[k] = _mm256_set1_epi32((int)h0[k]);
+    for (size_t at = 0; at <= page; at += 64) {
+        if (at < page) for (int half = 0; half < 2; half++) {
+            __m256i r[8], u[8];
+            for (int k = 0; k < 8; k++) r[k] = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(p + (size_t)k * page + at + (size_t)half * 32)), swap);
+            for (int k = 0; k < 8; k += 2) { u[k] = _mm256_unpacklo_epi32(r[k], r[k + 1]); u[k + 1] = _mm256_unpackhi_epi32(r[k], r[k + 1]); }
+            for (int k = 0; k < 8; k += 4) {
+                r[k] = _mm256_unpacklo_epi64(u[k], u[k + 2]); r[k + 1] = _mm256_unpackhi_epi64(u[k], u[k + 2]);
+                r[k + 2] = _mm256_unpacklo_epi64(u[k + 1], u[k + 3]); r[k + 3] = _mm256_unpackhi_epi64(u[k + 1], u[k + 3]);
+            }
+            for (int k = 0; k < 4; k++) {
+                w[half * 8 + k] = _mm256_permute2x128_si256(r[k], r[k + 4], 0x20);
+                w[half * 8 + k + 4] = _mm256_permute2x128_si256(r[k], r[k + 4], 0x31);
+            }
+        } else {                                                 /* the closing block: 0x80, zeros, the length in bits */
+            for (int k = 1; k < 15; k++) w[k] = _mm256_setzero_si256();
+            w[0] = _mm256_set1_epi32((int)0x80000000);
+            w[15] = _mm256_set1_epi32((int)(page * 8));
+        }
+        __m256i a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+        for (int k = 0; k < 64; k++) {
+            if (k >= 16) {
+                __m256i v = w[(k + 1) & 15], z = w[(k + 14) & 15];
+                w[k & 15] = ADD(ADD(w[k & 15], w[(k + 9) & 15]), ADD(X3(ROR(v, 7), ROR(v, 18), _mm256_srli_epi32(v, 3)), X3(ROR(z, 17), ROR(z, 19), _mm256_srli_epi32(z, 10))));
+            }
+            __m256i t1 = ADD(ADD(ADD(h, w[k & 15]), _mm256_set1_epi32((int)K256[k])), ADD(X3(ROR(e, 6), ROR(e, 11), ROR(e, 25)), _mm256_xor_si256(g, _mm256_and_si256(e, _mm256_xor_si256(f, g)))));
+            __m256i t2 = ADD(X3(ROR(a, 2), ROR(a, 13), ROR(a, 22)), _mm256_or_si256(_mm256_and_si256(a, b), _mm256_and_si256(c, _mm256_or_si256(a, b))));
+            h = g; g = f; f = e; e = ADD(d, t1); d = c; c = b; b = a; a = ADD(t1, t2);
+        }
+        s[0] = ADD(s[0], a); s[1] = ADD(s[1], b); s[2] = ADD(s[2], c); s[3] = ADD(s[3], d);
+        s[4] = ADD(s[4], e); s[5] = ADD(s[5], f); s[6] = ADD(s[6], g); s[7] = ADD(s[7], h);
+    }
+    uint32_t v[8][8];
+    for (int k = 0; k < 8; k++) _mm256_storeu_si256((__m256i *)v[k], s[k]);
+    for (int l = 0; l < 8; l++) for (int k = 0; k < 8; k++) { uint32_t x = __builtin_bswap32(v[k][l]); memcpy(out[l] + 4 * k, &x, 4); }
+#undef ROR
+#undef X3
+#undef ADD
+}
+
+/* LOCAL: the whole groups of eight pages; the lowest group that differs */
+typedef struct { const uint8_t *bytes, *slots; uint64_t page; uint32_t size; uint64_t bad; } group_job;
+static void groups_part(void *ctx, uint64_t lo, uint64_t hi)
+{
+    group_job *j = ctx;
+    uint8_t d[8][32];
+    for (uint64_t g = lo; g < hi; g++) {
+        sha256_x8(j->bytes + 8 * g * j->page, j->page, d);
+        bool same = true;
+        for (unsigned k = 0; k < 8; k++) same &= !memcmp(d[k], j->slots + (8 * g + k) * j->size, j->size);
+        if (same) continue;
+        for (uint64_t was = __atomic_load_n(&j->bad, __ATOMIC_RELAXED); g < was && !__atomic_compare_exchange_n(&j->bad, &was, g, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED); ) { }
+        return;
+    }
+}
+
 static bool pages_valid(const uint8_t *bytes, const hao_codesig *s, const hao_range *exec, int nexec, bool *bad_exec,
                         char *why, size_t n)
 {
@@ -448,7 +524,15 @@ static bool pages_valid(const uint8_t *bytes, const hao_codesig *s, const hao_ra
         return false;
     }
     const uint8_t *slots = s->cd + s->hash_off;
-    for (uint64_t at = 0, i = 0; at < s->code_limit; at += page, i++) {
+    uint64_t first = 0;
+    if ((s->hash_type == CS_HASHTYPE_SHA256 || s->hash_type == CS_HASHTYPE_SHA256_TRUNCATED) && (hao_cpu_features() & HAO_CPU_AVX2))
+    {
+        const uint64_t groups = s->code_limit / page / 8;
+        group_job j = {bytes, slots, page, s->hash_size, groups};
+        hao_parallel(groups, 64, groups_part, &j);
+        first = 8 * j.bad;                                       /* the loop below finds and names the page */
+    }
+    for (uint64_t at = first * page, i = first; at < s->code_limit; at += page, i++) {
         size_t len = s->code_limit - at < page ? (size_t)(s->code_limit - at) : (size_t)page;
         uint8_t d[CS_HASH_MAX];
         md(s->hash_type, bytes + at, len, d);
@@ -479,6 +563,40 @@ static bool pages_valid(const uint8_t *bytes, const hao_codesig *s, const hao_ra
  * here, and whoever asks second gets the first answer.
  */
 unsigned hao_slice_verify_passes;
+
+/* macOS keeps signatures by file, and only of one signer. A converted program has two: the Intel part is signed on this Mac, the ARM part
+ * by the app's maker. If the ARM part's is registered first, macOS refuses the Intel part's from then on: the program runs unsigned, without
+ * its rights, and its translated code is refused. Whoever registers the ARM part of a file calls this before. */
+void hao_codesig_intel_first(int fd)
+{
+    uint32_t h[2 + 5 * 8];
+    ssize_t got = pread(fd, h, sizeof h, 0);
+    if (got < 28 || OSSwapBigToHostInt32(h[0]) != FAT_MAGIC) return;
+    uint32_t n = OSSwapBigToHostInt32(h[1]);
+    for (uint32_t k = 0; k < n && k < 8 && 8 + 20 * (k + 1) <= (size_t)got; k++) {
+        const uint32_t *a = h + 2 + 5 * k;
+        if (OSSwapBigToHostInt32(a[0]) != (uint32_t)CPU_TYPE_X86_64) continue;
+        off_t off = OSSwapBigToHostInt32(a[2]);
+        struct mach_header_64 m;
+        if (pread(fd, &m, sizeof m, off) != sizeof m || m.magic != MH_MAGIC_64 || m.sizeofcmds > 1u << 20) continue;
+        uint8_t *lc = mmap(NULL, m.sizeofcmds + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (lc == MAP_FAILED) return;
+        if (pread(fd, lc, m.sizeofcmds, off + (off_t)sizeof m) == (ssize_t)m.sizeofcmds) {
+            for (uint32_t p = 0, i = 0; i < m.ncmds && p + sizeof(struct linkedit_data_command) <= m.sizeofcmds; i++) {
+                const struct linkedit_data_command *c = (const void *)(lc + p);
+                if (c->cmd == LC_CODE_SIGNATURE) {
+                    fsignatures_t fs = {.fs_file_start = off, .fs_blob_start = (void *)(uintptr_t)c->dataoff, .fs_blob_size = c->datasize};
+                    fs.fs_fsignatures_size = sizeof fs;
+                    fcntl(fd, F_ADDFILESIGS_INFO, &fs);
+                    break;
+                }
+                if (c->cmdsize < 8) break;
+                p += c->cmdsize;
+            }
+        }
+        munmap(lc, m.sizeofcmds + 1);
+    }
+}
 
 int hao_slice_verify(hao_slice *sl, bool *bad_exec, char *why, size_t n)
 {
@@ -739,6 +857,7 @@ static int check_image(hao_image *img, hao_slice *sl, char *k, size_t kn)
         fs.fs_blob_start = (void *)(uintptr_t)sl->sig_off;
         fs.fs_blob_size = sl->sig_size;
         fs.fs_fsignatures_size = sizeof fs;
+        hao_codesig_intel_first(img->fd);
         if (fcntl(img->fd, F_ADDFILESIGS_INFO, &fs) != 0) {
             user = true;   /* the kernel cannot hold it (x86_64: page shift 14 -> EBADEXEC); hao decides */
         } else if (memcmp(fs.fs_cdhash, cs->cdhash, sizeof cs->cdhash) || fs.fs_hash_type != cs->hash_type) {

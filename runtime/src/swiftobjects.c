@@ -5,6 +5,7 @@
  * Source: Swift ABI Metadata.h, ReflectionMirror.cpp and SwiftShims/Reflection.h.
  * No object names or fixed field offsets are used. This supplies the existing
  * register bridge, not a new claim about Swift reverse ABI compatibility. */
+#include <immintrin.h>
 #include "hao/runtime.h"
 #include "hao/swiftvalue.h"
 #include "hao/bridge.h"
@@ -285,12 +286,29 @@ static inline bool maybe_object(uint64_t a, uint64_t lo, uint64_t hi)
     return __atomic_load_n(&object_bits[bit >> 6], __ATOMIC_ACQUIRE) >> (bit & 63) & 1;
 }
 
+/* LOCAL: which of eight registers hold an aligned address in [lo, hi], two at a time: asked before every call into macOS */
+__attribute__((target("sse4.2"))) static inline unsigned in_range(const uint64_t *v, uint64_t lo, uint64_t hi)
+{
+    if (hi < lo) return 0;
+    const __m128i sign = _mm_set1_epi64x(INT64_MIN), base = _mm_set1_epi64x((long long)lo), low = _mm_set1_epi64x(7);
+    const __m128i span = _mm_set1_epi64x((long long)((hi - lo + 1) ^ (1ull << 63)));
+    unsigned m = 0;
+    for (int k = 0; k < 8; k += 2) {
+        /* one by one: translated code has just stored them so, and a load over two stores waits for both */
+        __m128i x = _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd((const double *)(const void *)(v + k)), (const double *)(const void *)(v + k + 1)));
+        __m128i ok = _mm_and_si128(_mm_cmpeq_epi64(_mm_and_si128(x, low), _mm_setzero_si128()), _mm_cmpgt_epi64(span, _mm_xor_si128(_mm_sub_epi64(x, base), sign)));
+        m |= (unsigned)_mm_movemask_pd(_mm_castsi128_pd(ok)) << k;
+    }
+    return m;
+}
 void hao_swift_objects_args(hao_thread *t)
 {
     if (!__atomic_load_n(&object_count, __ATOMIC_RELAXED)) return;
     uint64_t lo = __atomic_load_n(&object_min, __ATOMIC_ACQUIRE), hi = __atomic_load_n(&object_max, __ATOMIC_ACQUIRE);
-    for (int k = 0; k < 8; k++)
-        if (maybe_object(t->cpu.x[k], lo, hi)) prepare(t, t->cpu.x[k]);
+    for (unsigned m = in_range(t->cpu.x, lo, hi); m; m &= m - 1) {
+        uint64_t a = t->cpu.x[__builtin_ctz(m)];
+        if (maybe_object(a, lo, hi)) prepare(t, a);
+    }
     if (maybe_object(t->cpu.x[20], lo, hi)) prepare(t, t->cpu.x[20]);   /* native swiftself is outside the C argument mask */
 }
 

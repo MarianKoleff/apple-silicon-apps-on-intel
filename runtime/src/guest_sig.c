@@ -234,6 +234,7 @@ static int kernel_verdict(int fd, uint64_t slice_off, uint32_t sig_off, uint32_t
     fs.fs_blob_start = (void *)(uintptr_t)sig_off;
     fs.fs_blob_size = sig_size;
     fs.fs_fsignatures_size = sizeof fs;
+    hao_codesig_intel_first(fd);
     if (fcntl(fd, F_ADDFILESIGS_INFO, &fs) != 0) { snprintf(why, n, "%s", strerror(errno)); return 1; }
     if (memcmp(fs.fs_cdhash, s->cdhash, CS_CDHASH_LEN_) || fs.fs_hash_type != s->hash_type) {
         snprintf(why, n, "the kernel holds a different code signature for this file (rewritten in place?)");
@@ -256,7 +257,7 @@ static struct {
     OSStatus (*check)(SecStaticCodeRef_, SecCSFlags_, SecRequirementRef_);
     OSStatus (*req)(CFStringRef, SecCSFlags_, SecRequirementRef_ *);
     OSStatus (*info)(SecStaticCodeRef_, SecCSFlags_, CFDictionaryRef *);
-    CFStringRef *k_arch, *k_subarch, *k_unique, *k_cdhashes;
+    CFStringRef *k_arch, *k_subarch, *k_unique, *k_cdhashes, *k_offset;
 } sec;
 
 static struct {
@@ -306,6 +307,7 @@ static bool sec_load(void)
     SYM(k_subarch, "kSecCodeAttributeSubarchitecture");
     SYM(k_unique, "kSecCodeInfoUnique");
 #undef SYM
+    *(void **)&sec.k_offset = dlsym(h, "kSecCodeAttributeUniversalFileOffset");
     *(void **)&sec.k_cdhashes = dlsym(h, "kSecCodeInfoCdHashes");   /* every CodeDirectory's cdhash, if known */
     state = 1;
     return true;
@@ -340,12 +342,14 @@ static bool sec_satisfies(SecStaticCodeRef_ code, const char *req_text)
 /* team (may be NULL): *team_ok when the CMS's leaf certificate is issued for
  * that Team ID by Apple's developer anchor (a library's Team ID is the
  * CodeDirectory's, which only the certificate binds). */
-static SecStaticCodeRef_ selected_static_code(const char *path, int cpu, uint32_t subtype, char *why, size_t n)
+/* LOCAL FIX: at (0: unknown) is where the slice begins, for an ARM part the file does not list (hao/fat.h) */
+static SecStaticCodeRef_ selected_static_code(const char *path, int cpu, uint32_t subtype, uint64_t at, char *why, size_t n)
 {
     if (!sec_load()) { snprintf(why, n, "cannot load Security.framework"); return NULL; }
     CFURLRef url = cf.url(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
     int sub = (int)(subtype & ~CPU_SUBTYPE_MASK);
-    CFNumberRef c = cf.num(NULL, kCFNumberIntType, &cpu), sn = cf.num(NULL, kCFNumberIntType, &sub);
+    CFNumberRef c = cf.num(NULL, kCFNumberIntType, &cpu), sn = cf.num(NULL, kCFNumberIntType, &sub), sn2;
+    long long where = (long long)at;
     SecStaticCodeRef_ code = NULL;
     if (url && c && sn) {
         const void *keys[] = {*sec.k_arch, *sec.k_subarch}, *vals[] = {c, sn};
@@ -353,6 +357,16 @@ static SecStaticCodeRef_ selected_static_code(const char *path, int cpu, uint32_
         if (attrs) {
             OSStatus st = sec.create(url, 0, attrs, &code);
             cf.release(attrs);
+            if (st && at && sec.k_offset && (sn2 = cf.num(NULL, kCFNumberLongLongType, &where))) {
+                const void *by[] = {*sec.k_offset}, *it[] = {sn2};
+                if (code) cf.release(code);
+                code = NULL;
+                if ((attrs = cf.dict(NULL, by, it, 1, cf.keycb, cf.valcb))) {
+                    st = sec.create(url, 0, attrs, &code);
+                    cf.release(attrs);
+                }
+                cf.release(sn2);
+            }
             if (st) {
                 if (code) cf.release(code);
                 code = NULL;
@@ -371,7 +385,7 @@ static SecStaticCodeRef_ selected_static_code(const char *path, int cpu, uint32_
 bool hao_spawn_signed_slice(const char *path, int cpu, uint32_t subtype, const uint8_t cdhash[20])
 {
     char why[128];
-    SecStaticCodeRef_ code = selected_static_code(path, cpu, subtype, why, sizeof why);
+    SecStaticCodeRef_ code = selected_static_code(path, cpu, subtype, 0, why, sizeof why);
     if (!code) return false;
     CFDictionaryRef info = NULL;
     bool valid = sec.check(code, 1u << 4 /* kSecCSStrictValidate */, NULL) == 0 &&
@@ -382,10 +396,10 @@ bool hao_spawn_signed_slice(const char *path, int cpu, uint32_t subtype, const u
     return valid;
 }
 
-static int sec_verdict(const char *path, uint32_t subtype, const hao_codesig *s, bool *apple, const char *team, bool *team_ok,
+static int sec_verdict(const char *path, uint32_t subtype, uint64_t at, const hao_codesig *s, bool *apple, const char *team, bool *team_ok,
                        char *why, size_t n)
 {
-    SecStaticCodeRef_ code = selected_static_code(path, CPU_TYPE_ARM64, subtype, why, n);
+    SecStaticCodeRef_ code = selected_static_code(path, CPU_TYPE_ARM64, subtype, at, why, n);
     if (!code) return -1;
     int rc = 0;
     OSStatus valid = sec.check(code, kSecCSBasic_, NULL);
@@ -424,7 +438,7 @@ out:
  */
 enum { SEC_CHILD_VALID = 90, SEC_CHILD_APPLE = 91, SEC_CHILD_REFUSED = 92 };
 
-static int sec_ask(const char *path, uint32_t subtype, const hao_codesig *s, bool *apple, char *why, size_t n)
+static int sec_ask(const char *path, uint32_t subtype, uint64_t at, const hao_codesig *s, bool *apple, char *why, size_t n)
 {
     int p[2];
     if (pipe(p) != 0) { snprintf(why, n, "cannot ask Security.framework (pipe: %s)", strerror(errno)); return -1; }
@@ -436,7 +450,7 @@ static int sec_ask(const char *path, uint32_t subtype, const hao_codesig *s, boo
         close(p[0]);
         bool a = false;
         char w[400] = "";
-        int r = sec_verdict(path, subtype, s, &a, NULL, NULL, w, sizeof w);
+        int r = sec_verdict(path, subtype, at, s, &a, NULL, NULL, w, sizeof w);
         if (r != 0) (void)!write(p[1], w, strlen(w));
         _exit(r != 0 ? SEC_CHILD_REFUSED : a ? SEC_CHILD_APPLE : SEC_CHILD_VALID);
     }
@@ -655,7 +669,7 @@ static int guest_sig_enforce(int fd, const char *path, bool app)
                     hao_diag_prefix(f);
                     fprintf(f, "%s: the kernel did not register the signature (%s); asking Security.framework\n", path, kw);
                 }
-                if (sec_ask(path, sl->cpusubtype, &s, &apple, w2, sizeof w2) != 0) {
+                if (sec_ask(path, sl->cpusubtype, sl->off, &s, &apple, w2, sizeof w2) != 0) {
                     snprintf(why, sizeof why, "%s; the cdhash is in no trusted cdhash list, and the kernel did not "
                              "register the signature (%s)", w2, kw);
                     rc = -1;
@@ -725,7 +739,7 @@ int hao_guest_sig_image(const hao_slice *sl, const char *path, const char *team,
     bool team_ok = false, tsafe = team && team[0] && strlen(team) < 32;
     for (const char *t = team; tsafe && *t; t++)
         tsafe = (*t >= 'A' && *t <= 'Z') || (*t >= '0' && *t <= '9') || (*t >= 'a' && *t <= 'z');
-    if (sec_verdict(path, sl->cpusubtype, s, &out->apple, tsafe ? team : NULL, &team_ok, w2, sizeof w2) != 0) {
+    if (sec_verdict(path, sl->cpusubtype, sl->off, s, &out->apple, tsafe ? team : NULL, &team_ok, w2, sizeof w2) != 0) {
         snprintf(why, n, "%s", w2);
         return -1;
     }

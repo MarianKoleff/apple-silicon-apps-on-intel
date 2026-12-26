@@ -2,7 +2,7 @@
  * hao — arm64 -> x86_64 block translator.
  *
  * Execution model
- *   rbx      = hao_cpu * (guest registers live in memory: x[n] at [rbx+8n])
+ *   rbx      = hao_cpu * + CPU_BIAS (guest registers live in memory: x[n] at [rbx+8n-CPU_BIAS])
  *   r12      = per-thread jump-cache base, fixed for one entry
  *   rax..r11 = scratch
  *   EFLAGS   = guest NZCV while `fl.in_eflags` (N=SF Z=ZF V=OF, C = NOT CF)
@@ -18,7 +18,12 @@
  * Instructions without a native translation call a64_exec (the oracle-
  * checked interpreter) as a helper on the in-memory state.
  */
+#include "hao/macho.h"
 #include "hao/runtime.h"
+#include <setjmp.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/mach_time.h>
 #include <errno.h>
 #include <libkern/OSByteOrder.h>
 #include "hao/cpufeat.h"
@@ -48,6 +53,13 @@
 #include <mach-o/loader.h>
 #include <mach-o/getsect.h>
 #include <crt_externs.h>
+/* LOCAL: rbx points 0x80 bytes into hao_cpu while translated code runs, so that every general register is within a one-byte
+ * displacement (x16 to x30 and SP took four bytes: the most used ones). Offsets are written as before: xm and xmi take it off. */
+#define CPU_BIAS 0x80
+static inline xmem cpu_xm(int base, int32_t disp) { return xm(base, base == RBX ? disp - CPU_BIAS : disp); }
+static inline xmem cpu_xmi(int base, int index, int scale, int32_t disp) { return xmi(base, index, scale, base == RBX ? disp - CPU_BIAS : disp); }
+#define xm cpu_xm
+#define xmi cpu_xmi
 
 #define BITS(x, hi, lo) (((x) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1))
 #define BIT(x, n) (((x) >> (n)) & 1u)
@@ -75,6 +87,9 @@ typedef struct { uint64_t pc; void *code; } tentry;
  * Relative references never depend on a second mapping honouring a hint.
  * Only cache_alloc and block_commit move cache_ptr, under jit_lock. */
 static uint8_t *cache, *cache_ptr, *cache_end;
+/* LOCAL ADDITION: behind it, in the same W^X region, GEN_ARENAS parts for blocks of generated code (gen_take):
+ * [cache_end, cache_top). */
+static uint8_t *cache_top;
 static unsigned cache_code_mb;
 static uint8_t *thunk_area, *thunk_ptr, *thunk_end;        /* native-callable thunks (below) */
 static uint8_t *sig_area, *sig_ptr, *sig_end;
@@ -84,7 +99,17 @@ static uint8_t *thunk_gen, *sig_gen;   /* thunk code made up to here (whole page
 static uint8_t *thunk_entry;           /* jmp [rip+0]; .quad hao_callback_entry (stub page) */
 #define THUNK_TAB ((size_t)THUNK_SLOTS * 8 + (SIG_AREA / SIG_SLOT) * 16)
 #define ASYNC_RECORDS ((size_t)HAO_ASYNC_RECORD_SLOTS * HAO_ASYNC_RECORD_SIZE)
-#define ARENA_DATA (THUNK_TAB + ASYNC_RECORDS)
+/* LOCAL: cells for branches of generated code (exit_cell) */
+#define CELL_MAX (1u << 20)
+typedef struct { uint64_t pc; void *code, *code_fl, *warm, *warm_fl; uint64_t map; uint32_t next, unused[3]; } cell;
+#define CELLS ((size_t)CELL_MAX * sizeof(cell))
+static cell *cells;
+static uint32_t cell_n;                /* under jit_lock */
+/* LOCAL (ahead.inc): a byte per 16 of code, set when a library's block that starts there ran; the memory is taken as it is used */
+#define SEEN ((size_t)72 << 20)
+static uint8_t *seen;
+static bool seen_on;                   /* set before any block is made, or never */
+#define ARENA_DATA (THUNK_TAB + ASYNC_RECORDS + CELLS + SEEN)
 _Static_assert((4096 + THUNK_AREA + SIG_AREA + SCRATCH_SIZE) % 4096 == 0, "code must occupy whole pages");
 _Static_assert(ARENA_DATA % 4096 == 0, "arena data must occupy whole pages");
 _Static_assert(((uint64_t)CODE_MB_MAX << 20) + THUNK_AREA + SIG_AREA + SCRATCH_SIZE + 4096 + ARENA_DATA < 0x7fff0000ull,
@@ -107,6 +132,10 @@ static jtab *table;                   /* current table; atomic */
 static uint32_t table_used;           /* under jit_lock (the current table's used, for messages) */
 static uint64_t st_table_bytes;
 static int cache_full;                /* atomic: no new blocks; misses run in the interpreter */
+static void *dropped_stub;             /* LOCAL: entry_code */
+static void *miss_stub, *miss_fl_stub, *miss_end;   /* LOCAL: exit_cell */
+static uint64_t miss_stored;             /* in miss_stub: cpu.pc is stored from here */
+static void *exit_site_stub, *exit_site_end;   /* LOCAL: cold_parts */
 static void *exit_stub;               /* restores host state, returns eax */
 static void *probe_stub;              /* jump-cache miss: probes the translation table (build_stubs) */
 static void *fused_stub;              /* a BL to an import stub calls it (build_stubs, t_bl_import) */
@@ -192,10 +221,12 @@ static void jit_cpu_init(void) { jit_cpu = hao_cpu_features() & HAO_CPU_JIT; }
 /* The home slot, as exit_indirect's inline probe computes it: x ^ x >> 10 ^
  * x >> 20 of x = pc >> 2, so code aligned to pages (functions spread over
  * many images) still spreads over a small table. */
+/* LOCAL: was x ^ x >> 10 ^ x >> 20, which puts neighbouring blocks side by side: with the 800,000 blocks of an
+ * Electron app a probe walked 17 entries on average and up to thousands. The probe stub (build_stubs) does the same. */
+#define THASH_MUL 0x9E3779B97F4A7C15ull
 static inline uint32_t thash(uint64_t pc, uint32_t mask)
 {
-    uint64_t x = pc >> 2;
-    return (uint32_t)(x ^ (x >> 10) ^ (x >> 20)) & mask;
+    return (uint32_t)(((pc >> 2) * THASH_MUL) >> 32) & mask;
 }
 
 /* The current table's entry for pc, or NULL */
@@ -213,10 +244,20 @@ static const tentry *lookup_entry(uint64_t pc)
     return NULL;
 }
 
+/* LOCAL ADDITION: the code of an entry whose translation was dropped (hao_jit_drop). It leaves to the
+ * dispatcher, which translates the pc again. Every way into a block of generated code goes through an
+ * entry's code word (exit_direct makes no patched branch to or from one), so storing this there is
+ * enough; the old block stays in the cache for a thread still inside it. */
+static inline void *entry_code(const tentry *e)
+{
+    void *code = __atomic_load_n(&e->code, __ATOMIC_ACQUIRE);
+    return code == dropped_stub ? NULL : code;
+}
+
 static void *lookup(uint64_t pc)
 {
     const tentry *e = lookup_entry(pc);
-    return e ? __atomic_load_n(&e->code, __ATOMIC_ACQUIRE) : NULL;
+    return e ? entry_code(e) : NULL;
 }
 
 static jtab *jtab_new(unsigned bits)
@@ -231,6 +272,150 @@ static jtab *jtab_new(unsigned bits)
     st_table_bytes += n;
     return t;
 }
+
+/* LOCAL: which 256-byte pieces of guest code ever had a block that begins in them (hashed, never cleared; under
+ * jit_lock like the table's writers). JavaScript engines announce every piece of code they write, nearly all of
+ * it never translated yet: hao_jit_drop skips those pieces instead of looking up each instruction. */
+static uint64_t had_block[1u << 14];
+static inline unsigned had_block_bit(uint64_t pc) { return (unsigned)(((pc >> 8) * 0x9E3779B97F4A7C15ull) >> 44); }
+/* the same for 16 KB pieces: engines also announce whole pages */
+static uint64_t had_block16k[1u << 10];
+static inline unsigned had_block16k_bit(uint64_t pc) { return (unsigned)(((pc >> 14) * 0x9E3779B97F4A7C15ull) >> 48); }
+
+/* LOCAL: exactly which instructions of generated code have a translation that is not dropped yet: for each 16 KB of it one
+ * bit per instruction. The filters above are shared with the app's libraries, so in a large app many pieces passed them, and a
+ * piece dropped once was looked up again at every later announcement. Under jit_lock; the memory comes from mmap, since no
+ * allocator may be called there. A page keeps its place for good. When memory runs out, the filters do the work again. */
+typedef struct { uint64_t page; uint64_t any; uint64_t bits[64]; } gen_page;     /* page: pc >> 14, never 0; any: which of bits[] are not 0 */
+typedef struct { uint32_t mask, used; gen_page *at[]; } gen_dir;                 /* hashed by page, never full */
+static gen_dir *gen_pages;                  /* replaced when it grows, after it is filled: a fork may come at any point */
+static gen_page *gen_page_next, *gen_page_end;
+static bool gen_pages_lost;
+
+/* the page's place: its record, or the free one */
+static gen_page **gen_page_at(gen_dir *d, uint64_t page)
+{
+    uint32_t h = (uint32_t)((page * 0x9E3779B97F4A7C15ull) >> 32) & d->mask;
+    while (d->at[h] && d->at[h]->page != page) h = (h + 1) & d->mask;
+    return &d->at[h];
+}
+
+static void *gen_page_mem(size_t n)
+{
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) { gen_pages_lost = true; return NULL; }
+    st_table_bytes += n;
+    return p;
+}
+
+/* jit_lock held, before the block's entry is published: a block of generated code begins at pc */
+static void gen_mark(uint64_t pc)
+{
+    if (gen_pages_lost) return;
+    gen_dir *d = gen_pages;
+    if (!d || d->used > d->mask / 2) {
+        uint32_t size = d ? 2 * (d->mask + 1) : 1024;
+        gen_dir *grown = gen_page_mem(sizeof *grown + size * sizeof grown->at[0]);
+        if (!grown) return;
+        grown->mask = size - 1;
+        grown->used = d ? d->used : 0;
+        for (uint32_t k = 0; d && k <= d->mask; k++) if (d->at[k]) *gen_page_at(grown, d->at[k]->page) = d->at[k];
+        __atomic_store_n(&gen_pages, grown, __ATOMIC_RELEASE);
+        if (d) munmap(d, sizeof *d + ((size_t)d->mask + 1) * sizeof d->at[0]);
+        d = grown;
+    }
+    gen_page **at = gen_page_at(d, pc >> 14), *g = *at;
+    if (!g) {
+        if (gen_page_next == gen_page_end) {
+            const size_t n = 256u << 10;
+            gen_page *m = gen_page_mem(n);
+            if (!m) return;
+            gen_page_next = m;
+            gen_page_end = m + n / sizeof *m;
+        }
+        g = gen_page_next++;
+        g->page = pc >> 14;
+        d->used++;
+        __atomic_store_n(at, g, __ATOMIC_RELEASE);
+    }
+    unsigned k = (unsigned)(pc >> 8) & 63;
+    g->bits[k] |= 1ull << ((pc >> 2) & 63);
+    g->any |= 1ull << k;
+}
+
+/*
+ * LOCAL ADDITION: branches of generated code. A patched jump to such a block could not be taken back when the guest changes
+ * the block, and going through the jump cache costs a dozen instructions and the saving of NZCV at every branch, also in the
+ * tightest loop of a page's JavaScript. So each target has a cell in the arena's data tail, for good: its pc and where to go for
+ * it. A branch loads the cell's address and jumps through it. `code` is the target's translation, for NZCV in memory; `code_fl`
+ * the one for NZCV in EFLAGS and not saved: the block saves it first, unless it replaces it before reading it. The target's
+ * own block decides that, so nothing about it is assumed elsewhere. While there is no translation they are miss_stub and
+ * miss_fl_stub, which go the old way. Whoever drops a table entry of generated code resets its cells (cell_drop).
+ *
+ * `warm` and `warm_fl` are the same for a branch that brings the registers of `map` in their slots (entry_map). A cell keeps its
+ * map for good, since the branches made for it rely on it. Other code at the same pc may want another one: it gets another cell
+ * (`next`), at most CELL_WAYS; for a cell with another map than the block's, `warm` is the ordinary entry, always right.
+ */
+#define CELL_WAYS 12
+#define NO_REGS (~0ull)                      /* a map: per slot a byte with the guest register, or 0xff */
+static uint32_t *cell_index, cell_mask;      /* hashed by pc: number + 1 of the first cell; under jit_lock */
+static uint32_t *cell_at(uint32_t *index, uint32_t mask, uint64_t pc)
+{
+    uint32_t h = thash(pc, mask);
+    while (index[h] && cells[index[h] - 1].pc != pc) h = (h + 1) & mask;
+    return &index[h];
+}
+/* room for n more, so that a block's exits are all of one kind */
+static bool cell_room(uint32_t n)
+{
+    if (!cells || cell_n + n > CELL_MAX) return false;
+    if (cell_index && cell_n + n <= cell_mask / 2) return true;
+    uint32_t size = cell_index ? 2 * (cell_mask + 1) : 4096;
+    uint32_t *g = mmap(NULL, size * sizeof *g, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0), *old = cell_index;
+    if (g == MAP_FAILED) return false;
+    for (uint32_t k = 0; k < cell_n; k++) {      /* the first of each pc: it has the lowest number */
+        uint32_t *at = cell_at(g, size - 1, cells[k].pc);
+        if (!*at) *at = k + 1;
+    }
+    size_t old_size = old ? ((size_t)cell_mask + 1) * sizeof *old : 0;
+    cell_index = NULL;
+    cell_mask = size - 1;
+    cell_index = g;
+    if (old) munmap(old, old_size);
+    return true;
+}
+/* the cell for pc and map, made if needed (cell_room before); its number */
+static uint32_t cell_for(uint64_t pc, uint64_t map)
+{
+    uint32_t *at = cell_at(cell_index, cell_mask, pc), last = 0, ways = 0;
+    for (uint32_t k = *at; k; k = cells[k - 1].next, ways++) {
+        last = k;
+        if (cells[k - 1].map == map) return k - 1;
+    }
+    if (ways >= CELL_WAYS) return *at - 1;
+    cell *c = &cells[cell_n];
+    *c = (cell){.pc = pc, .map = map, .code = miss_stub, .code_fl = miss_fl_stub, .warm = miss_stub, .warm_fl = miss_fl_stub};
+    if (last) {      /* the entries another cell of this pc has, whose block has another map */
+        c->code = c->warm = cells[last - 1].code;
+        c->code_fl = c->warm_fl = cells[last - 1].code_fl;
+    }
+    cell_n++;
+    if (last) cells[last - 1].next = cell_n; else *at = cell_n;
+    return cell_n - 1;
+}
+static void cell_set(uint64_t pc, void *code, void *code_fl, void *warm, void *warm_fl, uint64_t map)
+{
+    if (!cell_index) return;
+    for (uint32_t k = *cell_at(cell_index, cell_mask, pc); k; k = cells[k - 1].next) {
+        cell *c = &cells[k - 1];
+        bool same = c->map == map;
+        __atomic_store_n(&c->code, code, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->code_fl, code_fl, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->warm, same ? warm : code, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->warm_fl, same ? warm_fl : code_fl, __ATOMIC_RELEASE);
+    }
+}
+static void cell_drop(uint64_t pc) { cell_set(pc, miss_stub, miss_fl_stub, miss_stub, miss_fl_stub, NO_REGS); }
 
 static tentry *jtab_find(jtab *t, uint64_t pc)
 {
@@ -263,14 +448,17 @@ static bool insert(uint64_t pc, void *code)
 {
     tentry *e = table ? jtab_find(table, pc) : NULL;
     if (!e) return false;
-    if (e->pc == pc) { __atomic_store_n(&e->code, code, __ATOMIC_RELEASE); return true; }
+    if (e->pc == pc) { __atomic_store_n(&e->code, code, __ATOMIC_RELEASE); cell_set(pc, code, miss_fl_stub, code, miss_fl_stub, NO_REGS); return true; }
     if (!table_room(1)) return false;
+    had_block[had_block_bit(pc) >> 6] |= 1ull << (had_block_bit(pc) & 63);
+    had_block16k[had_block16k_bit(pc) >> 6] |= 1ull << (had_block16k_bit(pc) & 63);
     e = jtab_find(table, pc);       /* the table may have grown */
     table->used++;
     __atomic_store_n(&table_used, table->used, __ATOMIC_RELAXED);
     e->code = code;
     __atomic_store_n(&e->pc, pc, __ATOMIC_RELEASE);
     __atomic_store_n(&table_epoch, table_epoch + 1, __ATOMIC_RELEASE);   /* after the entry: a miss recorded now is rechecked */
+    cell_set(pc, code, miss_fl_stub, code, miss_fl_stub, NO_REGS);
     return true;
 }
 
@@ -321,18 +509,18 @@ static void *cache_alloc(size_t n)
 
 /* Where the next block goes, or NULL if fewer than MAX_BLOCK_BYTES remain.
  * The block may use all the remaining space; block_commit claims it. */
-static uint8_t *block_open(size_t *avail)
+static uint8_t *block_open(uint8_t *ptr, uint8_t *end, size_t *avail)
 {
-    uint8_t *p = (uint8_t *)(((uintptr_t)cache_ptr + 15) & ~(uintptr_t)15);
-    if (p > cache_end || (size_t)(cache_end - p) < MAX_BLOCK_BYTES) return NULL;
-    *avail = (size_t)(cache_end - p);
+    uint8_t *p = (uint8_t *)(((uintptr_t)ptr + 15) & ~(uintptr_t)15);
+    if (p > end || (size_t)(end - p) < MAX_BLOCK_BYTES) return NULL;
+    *avail = (size_t)(end - p);
     return p;
 }
 
-static void block_commit(uint8_t *start, size_t len)
+static void block_commit(uint8_t **ptr, uint8_t *end, uint8_t *start, size_t len)
 {
-    cache_ptr = start + ((len + 15) & ~(size_t)15);
-    if (cache_ptr > cache_end) cache_ptr = cache_end;
+    *ptr = start + ((len + 15) & ~(size_t)15);
+    if (*ptr > end) *ptr = end;
 }
 
 /* ------------------------------------------------------- W^X
@@ -402,8 +590,28 @@ static int wx_frozen;                  /* a fork child that could not take the m
 static uintptr_t wx_window;            /* reserved (no access) for the write mappings, which replace a part */
 static uint64_t wx_busy;               /* a bit per slot with a write mapping in it */
 static int wx_forking;                 /* at-fork gate: no write mapping may span fork */
+/* LOCAL FIX: libSystem's own at-fork prepare handlers run after ours and can
+ * call back into guest code (a guest malloc zone's force_lock, as Chromium's
+ * allocator registers). If that code is not translated yet, the forking
+ * thread itself needs a write window while the gate is closed and would wait
+ * on its own gate forever. The forking thread may pass: its write ends
+ * (hao_wx_end) before fork() itself runs, so no alias spans the fork. */
+static pthread_t wx_fork_thread;
+static int wx_fork_thread_set;
+static pid_t wx_fork_pid;             /* the forking process, while its gate is closed */
+static inline int wx_gate_closed(void)
+{
+    if (!__atomic_load_n(&wx_forking, __ATOMIC_ACQUIRE)) return 0;
+    return !(__atomic_load_n(&wx_fork_thread_set, __ATOMIC_ACQUIRE) && pthread_equal(wx_fork_thread, pthread_self()));
+}
 static uint64_t wx_rand;               /* xorshift state: no lock (arc4random has one) */
 static uint64_t st_wx;
+#ifdef HAO_PROFILE
+static uint64_t pf_gen_blocks, pf_dropped, pf_drop_calls, pf_drop_bytes, pf_exits, pf_run;
+#define PF(x) __atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED)
+#else
+#define PF(x) ((void)0)
+#endif
 static int wx_cow_defeatured;          /* no memory entries of private memory: every region refused */
 
 int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
@@ -535,7 +743,7 @@ bool hao_wx_covers(uint64_t a, uint64_t n)
 
 /* The address to write the n bytes of executable memory at x through (one write: hao_wx_end), or
  * NULL in a fork child whose executable memory is frozen */
-void *hao_wx_begin(void *x, size_t n, hao_wx_win *win)
+static void *wx_begin(void *x, size_t n, hao_wx_win *win, bool wait)
 {
     if (__atomic_load_n(&wx_frozen, __ATOMIC_RELAXED)) return NULL;
     uintptr_t a = (uintptr_t)x;
@@ -550,7 +758,7 @@ void *hao_wx_begin(void *x, size_t n, hao_wx_win *win)
      * cannot miss a writer which is about to install a write mapping. */
     unsigned slot;
     for (;;) {
-        while (__atomic_load_n(&wx_forking, __ATOMIC_ACQUIRE)) usleep(100);
+        while (wx_gate_closed()) { if (!wait) return NULL; usleep(100); }
         slot = WX_SLOTS;
         for (unsigned k = 0; k < WX_SLOTS && slot == WX_SLOTS; k++) {
             unsigned s = (unsigned)((rnd + k) % WX_SLOTS);
@@ -558,7 +766,7 @@ void *hao_wx_begin(void *x, size_t n, hao_wx_win *win)
             if (!(__atomic_fetch_or(&wx_busy, bit, __ATOMIC_ACQ_REL) & bit)) slot = s;
         }
         if (slot == WX_SLOTS) wx_fail("W^X: every slot of the write window is in use; range, error:", lo, hi, 0);
-        if (!__atomic_load_n(&wx_forking, __ATOMIC_ACQUIRE)) break;
+        if (!wx_gate_closed()) break;
         __atomic_fetch_and(&wx_busy, ~(1ull << slot), __ATOMIC_RELEASE);
     }
     mach_vm_address_t w = wx_window + slot * WX_SLOT + ((rnd >> 8) % ((WX_SLOT - (hi - lo)) / WX_PAGE + 1)) * WX_PAGE;
@@ -569,18 +777,23 @@ void *hao_wx_begin(void *x, size_t n, hao_wx_win *win)
     __atomic_fetch_add(&st_wx, 1, __ATOMIC_RELAXED);
     return (void *)((uintptr_t)w + (a - lo));
 }
+void *hao_wx_begin(void *x, size_t n, hao_wx_win *win) { return wx_begin(x, n, win, true); }
 
 /* No runtime mutex is held here: fork_prepare runs before libSystem's own
  * prepare handlers. It only closes the W^X writer gate and drains active
  * aliases, avoiding a child snapshot with a write alias installed. */
 void hao_jit_fork_prepare(void)
 {
+    wx_fork_thread = pthread_self();
+    wx_fork_pid = getpid();
+    __atomic_store_n(&wx_fork_thread_set, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&wx_forking, 1, __ATOMIC_RELEASE);
     while (__atomic_load_n(&wx_busy, __ATOMIC_ACQUIRE)) usleep(100);
 }
 
 void hao_jit_fork_parent(void)
 {
+    __atomic_store_n(&wx_fork_thread_set, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&wx_forking, 0, __ATOMIC_RELEASE);
 }
 
@@ -641,6 +854,7 @@ static void wx_fork_child(void)
     }
     wx_busy = 0;
     wx_forking = 0;
+    wx_fork_thread_set = 0;
     uint32_t k = __atomic_load_n(&wx_n, __ATOMIC_ACQUIRE);
     bool ok = true;
     for (uint32_t i = 0; i < k; i++) {
@@ -659,7 +873,11 @@ static void wx_fork_child(void)
     if (wx_frozen) hao_use_jit = 0;
 }
 
-bool hao_wx_frozen(void) { return __atomic_load_n(&wx_frozen, __ATOMIC_RELAXED) != 0; }
+/* LOCAL FIX: libSystem's own child handlers run before fork_child and may call
+ * a guest malloc zone's force_unlock. The gate copied closed from the parent,
+ * with another pid, tells such an early child apart. */
+static bool wx_early_child(void) { return __atomic_load_n(&wx_forking, __ATOMIC_ACQUIRE) && getpid() != wx_fork_pid; }
+bool hao_wx_frozen(void) { return __atomic_load_n(&wx_frozen, __ATOMIC_RELAXED) != 0 || (!wx_rosetta && wx_early_child()); }
 
 /* The region of hao's executable memory holding [a, a+n), or NULL */
 static const wx_region *wx_holding(uint64_t a, uint64_t n)
@@ -759,12 +977,13 @@ static void jit_warn(void)
  * readers (signal handlers) take none. Every block starts 16-aligned, so
  * one entry per 16 bytes of cache (reserved, touched as used) never fills. */
 typedef struct { uint64_t code, pc; } rment;
-static rment *rmap;
+static rment *rmap_all;
 static uint32_t rmap_n, rmap_cap;
 
 static void rmap_add(const void *code, uint64_t pc)
 {
     uint32_t n = rmap_n;
+    rment *rmap = rmap_all;
     if (!rmap || n >= rmap_cap || (n && rmap[n - 1].code >= (uint64_t)(uintptr_t)code)) {
         __atomic_fetch_or(&warn_pending, WARN_RMAP, __ATOMIC_RELAXED);
         return;
@@ -774,10 +993,136 @@ static void rmap_add(const void *code, uint64_t pc)
     __atomic_store_n(&rmap_n, n + 1, __ATOMIC_RELEASE);
 }
 
+/*
+ * LOCAL ADDITION: space for blocks of generated code. A JIT replaces its code for as long as it runs, so what a
+ * dropped translation used must come back. Such blocks go into GEN_ARENAS arenas in turn, each filled upward like
+ * the cache (and with a map of its own, as rmap). To use one again, every entry into it is dropped, after which a
+ * thread can hold an address in it only if it took it before: in its registers or on its native stack, where a
+ * block's helper call, a signal frame or the dispatcher's own variables are. Each thread is stopped for that look
+ * (gen_busy). Anything that resembles such an address keeps the arena as it is, and the next one is tried.
+ * Nothing else refers to these blocks: branches are not patched to them (exit_direct, chain_exit), cells are reset, jump caches
+ * name table entries, and an address map is read only for an address some thread is at. jit_lock.
+ */
+#define GEN_ARENAS 4
+typedef struct { uint32_t at[8]; } gen_exits;        /* the cells a block's branches go through, for hao_jit_locate */
+typedef struct { uint8_t *lo, *hi, *ptr; rment *map; gen_exits *exits; uint32_t n; } gen_arena;
+static gen_arena gen_arenas[GEN_ARENAS];
+static unsigned gen_cur, st_gen_turns;
+static uint64_t gen_retry;                      /* mach time before which no arena is looked for again */
+int hao_guest_suspends;                         /* machthread.c: the guest is stopping a thread right now */
+
+static const gen_arena *gen_arena_of(uint64_t a)
+{
+    if (a < (uint64_t)(uintptr_t)cache_end || a >= (uint64_t)(uintptr_t)cache_top) return NULL;
+    for (int k = 0; k < GEN_ARENAS; k++)
+        if (a >= (uint64_t)(uintptr_t)gen_arenas[k].lo && a < (uint64_t)(uintptr_t)gen_arenas[k].hi) return &gen_arenas[k];
+    return NULL;
+}
+static void gen_map_add(const void *code, uint64_t pc, gen_exits exits)
+{
+    gen_arena *g = &gen_arenas[gen_cur];
+    if (!g->map || !g->exits) return;
+    g->exits[g->n] = exits;
+    g->map[g->n] = (rment){(uint64_t)(uintptr_t)code, pc};
+    __atomic_store_n(&g->n, g->n + 1, __ATOMIC_RELEASE);
+}
+
+static bool gen_words(const uint64_t *p, const uint64_t *end, uint64_t lo, uint64_t hi)
+{
+    for (; p < end; p++) if (*p - lo < hi - lo) return true;
+    return false;
+}
+/* Whether some thread may still be in, or go back to, [lo, hi). No lock is taken and nothing allocated while
+ * another thread is stopped: it may hold any lock. */
+__attribute__((noinline)) static bool gen_busy(uint64_t lo, uint64_t hi)
+{
+    jmp_buf regs;                               /* this thread's callee-saved registers, onto its stack */
+    (void)_setjmp(regs);
+    pthread_t me = pthread_self();
+    uint64_t here = (uint64_t)(uintptr_t)__builtin_frame_address(0) & ~7ull;
+    uint64_t top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(me), size = pthread_get_stacksize_np(me);
+    if (here > top || here < top - size) return true;           /* a signal stack: not looked through */
+    if (gen_words((const uint64_t *)(uintptr_t)here, (const uint64_t *)(uintptr_t)top, lo, hi)) return true;
+    thread_act_array_t th;
+    mach_msg_type_number_t n;
+    if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) return true;
+    size_t blen = n * 2 * sizeof(uint64_t);
+    uint64_t *b = mmap(NULL, blen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    bool busy = b == MAP_FAILED;
+    thread_t self = pthread_mach_thread_np(me);
+    for (unsigned k = 0; !busy && k < n; k++) {                 /* their stacks, before any is stopped */
+        pthread_t p = th[k] == self ? NULL : pthread_from_mach_thread_np(th[k]);
+        if (!p) continue;
+        b[2 * k] = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(p);
+        b[2 * k + 1] = b[2 * k] - pthread_get_stacksize_np(p);
+    }
+    for (unsigned k = 0; !busy && k < n; k++) {
+        if (th[k] == self) continue;
+        if (__atomic_load_n(&hao_guest_suspends, __ATOMIC_SEQ_CST)) { busy = true; break; }
+        if (thread_suspend(th[k]) != KERN_SUCCESS) continue;    /* it ended */
+        x86_thread_state64_t s;
+        mach_msg_type_number_t c = x86_THREAD_STATE64_COUNT;
+        kern_return_t kr = thread_get_state(th[k], x86_THREAD_STATE64, (thread_state_t)&s, &c);
+        if (kr == KERN_SUCCESS) {
+            uint64_t sp = s.__rsp & ~7ull;
+            if (gen_words((const uint64_t *)(const void *)&s, (const uint64_t *)(const void *)(&s + 1), lo, hi)) busy = true;
+            else if (!s.__rsp) { }                              /* not started, or ending */
+            else if (!b[2 * k] || sp > b[2 * k] || sp < b[2 * k + 1]) busy = true;
+            else busy = gen_words((const uint64_t *)(uintptr_t)sp, (const uint64_t *)(uintptr_t)b[2 * k], lo, hi);
+        }
+        thread_resume(th[k]);
+    }
+    if (b != MAP_FAILED) munmap(b, blen);
+    for (unsigned k = 0; k < n; k++) mach_port_deallocate(mach_task_self(), th[k]);
+    mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)th, n * sizeof *th);
+    return busy;
+}
+
+/* Another arena becomes the current one; false when every one may be in use. */
+static bool gen_turn(void)
+{
+    if (mach_absolute_time() < gen_retry) return false;
+    for (unsigned k = 1; k < GEN_ARENAS; k++) {
+        unsigned next = (gen_cur + k) % GEN_ARENAS;
+        gen_arena *g = &gen_arenas[next];
+        if (g->ptr != g->lo + 16) {
+            for (jtab *t = table; t; t = t->prev)
+                for (uint32_t i = 0; i <= t->mask; i++) {
+                    uint64_t code = (uint64_t)(uintptr_t)t->e[i].code;
+                    if (code >= (uint64_t)(uintptr_t)g->lo && code < (uint64_t)(uintptr_t)g->hi)
+                        __atomic_store_n(&t->e[i].code, dropped_stub, __ATOMIC_SEQ_CST);
+                }
+            for (uint32_t i = 0; i < cell_n; i++) {
+                uint64_t code = (uint64_t)(uintptr_t)cells[i].code;     /* the others are in the same block or stubs */
+                if (code < (uint64_t)(uintptr_t)g->lo || code >= (uint64_t)(uintptr_t)g->hi) continue;
+                __atomic_store_n(&cells[i].code, miss_stub, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&cells[i].code_fl, miss_fl_stub, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&cells[i].warm, miss_stub, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&cells[i].warm_fl, miss_fl_stub, __ATOMIC_SEQ_CST);
+            }
+            /* no block starts at lo, so that the bounds themselves, in this very frame, do not count */
+            if (gen_busy((uint64_t)(uintptr_t)g->lo + 16, (uint64_t)(uintptr_t)g->hi)) continue;
+            __atomic_store_n(&g->n, 0, __ATOMIC_RELEASE);
+            g->ptr = g->lo + 16;
+            st_gen_turns++;
+        }
+        gen_cur = next;
+        return true;
+    }
+    gen_retry = mach_absolute_time() + 200000000;               /* 0.2 s on an Intel Mac */
+    return false;
+}
+
 /* ------------------------------------------------------- translation */
 
 #define RC_SLOTS 6                      /* host registers of the guest register cache (rc_host) */
 
+#define MAX_SIDES 6      /* LOCAL: conditional branches a block goes on behind (fetch_run) */
+#define MAX_COLD 56
+#define MAX_HELPS 40     /* LOCAL: instructions of a block with their way to the interpreter behind it (jit_fp.inc) */
+#define VC_SLOTS 6
+#define VC_XMM(s) (2 + (s))
+struct vloc { xren ren; int8_t vreg[VC_SLOTS]; uint8_t vdbl[VC_SLOTS]; };
 #define CLOSURE_LITS (MAX_BLOCK_INSNS / 4)   /* each takes ADRP, ADD, MOV and PACIA */
 typedef struct {
     xbuf b;
@@ -813,7 +1158,16 @@ typedef struct {
     int nlinks, caplinks;
     /* hao_jit_locate: re-emit without side effects, recording where each
      * guest instruction starts and whether NZCV lives in host RFLAGS there */
+    bool ahead;                 /* LOCAL: ahead.inc: without the lock, several at once */
     bool dry;
+    uint64_t first;         /* LOCAL: the block's first instruction */
+    bool warm;              /* LOCAL: registers are carried over direct branches (entry_map) */
+    bool cells;             /* LOCAL: exit_cell for generated code */
+    size_t entry, body;     /* LOCAL: where the block begins for NZCV in memory, and with the registers of `map` in their slots (emit_block) */
+    uint64_t map;
+    struct { uint64_t pc, map; uint32_t cell; int idx; } succ[MAX_SIDES + 2];   /* where its direct branches go */
+    int nsucc;
+    gen_exits exits;
     uint32_t *rec_off;
     bool *rec_fl;
     int nrec;
@@ -834,9 +1188,34 @@ typedef struct {
      * still holds its address because it had no Swift entry yet */
     struct closure_lit { uint32_t at, lit; uint64_t guest; } lits[CLOSURE_LITS];
     int nlits;
+    /* LOCAL: scalar floating point (jit_fp.inc): the V register in xmm2.., what is known of the values' sizes, FCMP and its branches */
+    int8_t vreg[VC_SLOTS];
+    uint8_t vdbl[VC_SLOTS];
+    uint32_t vused[VC_SLOTS], vtick, vpin;
+    struct { uint8_t width; int16_t lo, hi; uint64_t dep; } vi[32];     /* dep: true only behind the checks of these helps[] */
+    uint64_t vneed;                     /* helps[] whose checks a later instruction relied on */
+    struct vloc *loc_v;                 /* as loc_map, for hao_jit_locate_vregs */
+    xren ren;                           /* the xmm registers' names (hao/x86.h) */
+    int fcmp_left, fcmp_idx;            /* branches to come that use the flags of an FCMP; where it is */
+    int ncold, nsides, nhelps;
+    /* from here on not cleared (TCTX_CLEAR) */
+    /* LOCAL: rarely run parts, written behind the block's own code (cold_parts) */
+    struct cold_part { uint32_t site; int32_t at; uint8_t kind, idx, side, pos; bool fl, in; uint64_t target; } cold[MAX_COLD];
+    struct { int8_t slot[32]; uint32_t regs[6]; } sides[2 * MAX_SIDES + 2];   /* the register cache at a COLD_SIDE */
+    struct { uint32_t jump[4], back; struct { int8_t slot[32]; uint32_t regs[6]; } regs; int8_t vreg[VC_SLOTS]; uint8_t vdbl[VC_SLOTS], n; int8_t map[16]; } helps[MAX_HELPS];
 } tctx;
-#define ST(x) do { if (!t->dry) x++; } while (0)
+#define ST(x) do { if (!t->dry && !t->ahead) x++; } while (0)       /* ahead: several threads at once */
 
+#define TCTX_CLEAR offsetof(tctx, cold)
+enum { COLD_EXIT, COLD_SIDE, COLD_HELP };
+static void vc_reset(tctx *t);
+static int vc_new(tctx *t);
+static int vc_find(tctx *t, unsigned r, int dbl);
+static void vc_bind(tctx *t, unsigned r, int s, int dbl);
+static bool vc_keeps(tctx *t, uint32_t i);
+static bool t_fp_fast(tctx *t, uint32_t i, uint64_t pc);
+static void fcmp_branch(tctx *t, unsigned cond, uint64_t target);
+#define FCMP_POS(t) ((uint8_t)((t)->fcmp_left ? (t)->fcmp_idx : (t)->idx))   /* the instruction that runs again if this one is left */
 #define XR(n) xm(RBX, CPU_OFF_X(n))
 #define FLAGS xm(RBX, CPU_OFF_FLAGS)
 
@@ -1069,6 +1448,26 @@ static int rc_src(tctx *t, int scratch, unsigned r, bool sp_ok)
     x_mov_ld(&t->b, 8, scratch, XR(r));
     return scratch;
 }
+/* LOCAL: register rm extended as an ARM extended-register operand (opt), the cached value if there is one: reading back what an
+ * instruction has just stored costs five cycles, in front of a load ten. In the slot itself or RCX. */
+static int rc_extended(tctx *t, unsigned rm, unsigned opt)
+{
+    if (rm == 31) { x_mov_ri(&t->b, RCX, 0); return RCX; }
+    if ((opt & 3) == 3) return rc_src(t, RCX, rm, false);
+    int s = t->rc_on ? t->rc_slot[rm] : -1;
+    int size = 1 << (opt & 3);
+    if (s < 0) {
+        if (opt & 4) x_movs_ld(&t->b, size, 1, RCX, XR(rm)); else x_mov_ld(&t->b, size, RCX, XR(rm));
+        return RCX;
+    }
+    t->rc_used[s] = ++t->rc_tick;
+    if (opt & 4) x_movsx_rr(&t->b, size, 1, RCX, rc_host[s]);
+    else if (size == 4) x_mov_rr(&t->b, 0, RCX, rc_host[s]);
+    else if (size == 2) x_movzx16_rr(&t->b, RCX, rc_host[s]);
+    else x_movzx8_rr(&t->b, RCX, rc_host[s]);
+    return RCX;
+}
+static uint32_t rc_reads(uint32_t i);
 /* Where the current instruction computes r's new value: an empty slot
  * (kept until the instruction ends) when r is read again later, else
  * `scratch`. stx(t, r, that register, ...) stores it and, from a slot,
@@ -1076,10 +1475,34 @@ static int rc_src(tctx *t, int scratch, unsigned r, bool sp_ok)
 static int rc_dst(tctx *t, unsigned r, int scratch, bool sp_ok)
 {
     if (r == 31 && !sp_ok) return scratch;
-    int s;
-    if (!t->rc_on || !(rc_later(t) & 1u << r) || (s = rc_victim(t)) < 0) return scratch;
+    if (!t->rc_on || !(rc_later(t) & 1u << r)) return scratch;
+    int s = t->rc_slot[r];
+    if (s >= 0 && !(t->rc_pin >> s & 1) && !t->skip && !(rc_reads(t->insns[t->idx]) >> r & 1)) rc_drop(t, r);   /* LOCAL: its own again */
+    else if ((s = rc_victim(t)) < 0) return scratch;
     t->rc_pin |= 1u << s;
     return rc_host[s];
+}
+/* LOCAL: rc_dst for a result that one Intel instruction computes: r's own slot even if that instruction reads it. The slot counts
+ * as r's old value up to that instruction (a signal handler may change it there); stx drops it right behind. */
+static int rc_dst_one(tctx *t, unsigned r, int scratch, bool sp_ok)
+{
+    int s = t->rc_on && (r != 31 || sp_ok) ? t->rc_slot[r] : -1;
+    if (s < 0 || !(rc_later(t) & 1u << r)) return rc_dst(t, r, scratch, sp_ok);
+    t->rc_pin |= 1u << s;
+    return rc_host[s];
+}
+/* LOCAL: rc_dst with rn's value moved there, for an operation in place whose other operand is in m; rd = rd op m needs no move.
+ * The caller drops rd behind the operation */
+static int rc_dst_from(tctx *t, unsigned rd, unsigned rn, int sf, int m, bool dst_sp, bool src_sp)
+{
+    int s = t->rc_on && rd == rn && (rn != 31 || (src_sp && dst_sp)) ? t->rc_slot[rn] : -1;
+    if (s >= 0 && rc_host[s] != m && rc_later(t) & 1u << rd) {
+        t->rc_pin |= 1u << s;
+        return rc_host[s];
+    }
+    int d = rc_dst(t, rd, RAX, dst_sp);
+    ldx(t, d, rn, sf, src_sp);
+    return d;
 }
 /* 64-bit register move rd = rs (31: SP for both; the caller excludes ZR):
  * one store of rd from the slot holding rs. rd, if read again, gets a slot
@@ -1122,15 +1545,258 @@ static void exit_with(tctx *t, int reason)
 }
 
 static bool exit_live(const tctx *t, uint64_t target);
+static uint32_t rc_writes(uint32_t i);
+static bool is_block_end(uint32_t i);
+static bool cond_branch(uint32_t i, uint64_t pc, uint64_t *target);
+static bool im_has_code(const hao_image *im, uint64_t a);
+/* blocks of an image are made with two entries by the JIT, not in prepared code (AOT), which may take their place */
+static bool im_warm(const hao_image *im) { return !im->generated && !im->aot && !__atomic_load_n(&im->aot_mapped, __ATOMIC_RELAXED); }
 
 /* direct branch exit: patchable jmp to a link stub. NZCV still in EFLAGS
  * is saved unless the code at the target replaces it before reading it. */
+static void exit_indirect(tctx *t, int kind);
+/*
+ * LOCAL ADDITION: registers carried over direct branches. Every block used to begin with an empty register cache, so a loop's
+ * counter was read back from memory at each turn, which costs more than the loop's work. Now a block has two entries: the ordinary
+ * one loads the registers the block reads first (entry_map, at most one per slot), then comes the second one, `body`. A direct
+ * branch puts those of its target into their slots (a register move, or the load the block would have done) and goes to the second
+ * one. Memory always holds every register too, so the ordinary entry is right from anywhere: the dispatcher, returns, stubs.
+ * The map depends on the target's instructions alone. An image's do not change; for generated code the cell keeps the map.
+ */
+#define ENTRY_SCAN 24
+static uint64_t entry_map(const uint32_t *insns, int n)
+{
+    uint64_t map = NO_REGS;
+    uint32_t seen = 0;
+    int used = 0;
+    for (int k = 0; k < n && k < ENTRY_SCAN; k++) {
+        uint32_t i = insns[k], d = BITS(i, 4, 0), rn = BITS(i, 9, 5), r = 0, w = 0;
+        unsigned op0 = BITS(i, 28, 25);
+        if (op0 == 0x8 || op0 == 0x9) {
+            r = rc_reads(i);
+            if (BITS(i, 25, 23) != 2) r &= ~(1u << 31);                 /* ZR, but SP for ADD and SUB */
+            w = 1u << d;
+        } else if (op0 == 0x5 || op0 == 0xD) {
+            r = rc_reads(i) & ~(1u << 31);
+            w = rc_writes(i);
+        } else if ((op0 & 5) == 4) {                                    /* loads and stores */
+            bool pair = (i & 0x3A000000) == 0x28000000, one = (i & 0x3A000000) == 0x38000000, simd = BIT(i, 26);
+            if (pair || one) {
+                r = (rc_reads(i) & ~(1u << 31)) | 1u << rn;
+                if (!simd && (pair ? BIT(i, 22) : BITS(i, 23, 22) != 0)) w = 1u << d | (pair ? 1u << BITS(i, 14, 10) : 0);
+            } else if ((i & 0x3B000000) == 0x18000000) w = simd ? 0 : 1u << d;
+            else r = 1u << rn;
+        } else if ((i & 0x7C000000) == 0x34000000) r = 1u << d & ~(1u << 31);
+        else if ((i & 0xFE000000) == 0xD6000000) r = 1u << rn & ~(1u << 31);
+        r &= ~seen;
+        if (__builtin_popcount(seen | r) > RC_SLOTS) break;             /* more would push each other out before they are read */
+        for (; r && used < RC_SLOTS; r &= r - 1, used++) {
+            unsigned x = (unsigned)__builtin_ctz(r);
+            seen |= 1u << x;
+            map = (map & ~(0xffull << 8 * used)) | (uint64_t)x << 8 * used;
+        }
+        seen |= w;
+        if (used == RC_SLOTS) break;
+    }
+    return map;
+}
+static int fetch_run(uint64_t pc, const hao_image *im, uint32_t *insns);
+static uint64_t entry_map_at(const hao_image *im, uint64_t pc)
+{
+    uint32_t insns[MAX_BLOCK_INSNS];
+    if (!im || pc & 3) return NO_REGS;
+    return entry_map(insns, fetch_run(pc, im, insns));
+}
+static inline unsigned map_reg(uint64_t map, int s) { return (unsigned)(map >> 8 * s) & 0xff; }
+static uint32_t map_regs(uint64_t map)
+{
+    uint32_t r = 0;
+    for (int s = 0; s < RC_SLOTS; s++) if (map_reg(map, s) != 0xff) r |= 1u << map_reg(map, s);
+    return r;
+}
+/* the loads between a block's two entries */
+static void entry_loads(tctx *t, uint64_t map)
+{
+    for (int s = 0; s < RC_SLOTS; s++) {
+        unsigned r = map_reg(map, s);
+        if (r == 0xff) continue;
+        x_mov_ld(&t->b, 8, rc_host[s], XR(r));
+        rc_bind(t, s, r);
+    }
+}
+static size_t entry_loads_len(uint64_t map)
+{
+    size_t n = 0;
+    for (int s = 0; s < RC_SLOTS; s++) if (map_reg(map, s) != 0xff) n += CPU_OFF_X(map_reg(map, s)) == CPU_BIAS ? 3 : 4;
+    return n;
+}
+/* where branches from the JIT enter the image's block for pc, whose ordinary entry is code (jit_lock or not) */
+static void *image_warm(uint64_t pc, void *code)
+{
+    const hao_image *im = hao_image_for_code(pc);
+    if (!im || !im_warm(im)) return code;
+    return (uint8_t *)code + entry_loads_len(entry_map_at(im, pc));
+}
+/* Before a branch: the registers of map into their slots. A slot whose register another one waits for goes later; a circle is
+ * opened with a load. NZCV stays. */
+static void exit_regs(tctx *t, uint64_t map)
+{
+    t->rc_pin = 0;
+    for (bool force = false;;) {
+        int left = 0, done = 0;
+        for (int s = 0; s < RC_SLOTS; s++) {
+            unsigned r = map_reg(map, s);
+            if (r == 0xff || t->rc_slot[r] == s) continue;
+            uint32_t in = t->rc_regs[s];
+            if (in && !force) {
+                unsigned q = (unsigned)__builtin_ctz(in);
+                bool wanted = false;
+                for (int o = 0; o < RC_SLOTS; o++) if (o != s && map_reg(map, o) == q) wanted = true;
+                if (wanted) { left++; continue; }
+            }
+            force = false;
+            if (in) rc_drop(t, (unsigned)__builtin_ctz(in));
+            int from = t->rc_slot[r];
+            if (from >= 0) { x_mov_rr(&t->b, 1, rc_host[s], rc_host[from]); rc_drop(t, r); }
+            else x_mov_ld(&t->b, 8, rc_host[s], XR(r));
+            rc_bind(t, s, r);
+            done++;
+        }
+        if (!left) return;
+        force = !done;
+    }
+}
+/* the block's cache, for the code after an exit in its middle */
+typedef struct { int8_t slot[32]; uint32_t regs[RC_SLOTS]; } rc_state;
+_Static_assert(sizeof(rc_state) == sizeof ((tctx *)0)->sides[0], "tctx.sides holds rc_state");
+static rc_state rc_save(const tctx *t) { rc_state s; memcpy(s.slot, t->rc_slot, sizeof s.slot); memcpy(s.regs, t->rc_regs, sizeof s.regs); return s; }
+static void rc_back(tctx *t, const rc_state *s) { memcpy(t->rc_slot, s->slot, sizeof s->slot); memcpy(t->rc_regs, s->regs, sizeof s->regs); rc_note(t); }
+
+static int successor(const tctx *t, uint64_t target);
+/* LOCAL ADDITION: a direct branch of generated code (cell, above) */
+static void exit_cell(tctx *t, uint64_t target)
+{
+    int k = successor(t, target);
+    exit_regs(t, t->succ[k].map);
+    x_lea_rip(&t->b, RCX, (uint8_t *)&cells[t->succ[k].cell] - t->wdelta);
+    x_jmp_m(&t->b, xm(RCX, t->in_eflags && t->dirty ? (int32_t)offsetof(cell, warm_fl) : (int32_t)offsetof(cell, warm)));
+}
+/* the targets of a block's direct branches at its end (none: it leaves another way), with their maps */
+static void add_successor(tctx *t, uint64_t to, int idx)
+{
+    int k = t->nsucc++;
+    t->succ[k].pc = to;
+    t->succ[k].idx = idx;
+    if (!t->cells) t->succ[k].map = im_has_code(t->im, to) ? entry_map_at(t->im, to) : NO_REGS;
+    else {
+        if (!t->dry) {
+            const hao_image *im = hao_image_for_code(to);
+            t->exits.at[k] = cell_for(to, im && im->generated ? entry_map_at(im, to) : NO_REGS);
+        }
+        t->succ[k].cell = t->exits.at[k];
+        t->succ[k].map = cells[t->exits.at[k]].map;
+    }
+}
+static void find_successors(tctx *t, uint64_t pc, const uint32_t *insns, int n)
+{
+    t->nsucc = 0;
+    if (!t->warm || n <= 0) return;
+    uint64_t to;
+    for (int k = 0; k < n - 1; k++) if (cond_branch(insns[k], pc + 4u * (unsigned)k, &to)) add_successor(t, to, k);
+    uint32_t i = insns[n - 1];
+    uint64_t last = pc + 4u * (unsigned)(n - 1);
+    if ((i & 0x7C000000) == 0x14000000) add_successor(t, last + (uint64_t)(sext(BITS(i, 25, 0), 26) * 4), n - 1);
+    else if (cond_branch(i, last, &to)) { add_successor(t, to, n - 1); add_successor(t, last + 4, n - 1); }
+    else if ((i & 0xFF000000) == 0x54000000) add_successor(t, last + (uint64_t)(sext(BITS(i, 23, 5), 19) * 4), n - 1);     /* B.AL */
+    else if (!is_block_end(i)) add_successor(t, last + 4, n);
+}
+/* the successor instruction idx branches to; -1: none (a B.cond that always branches) */
+static int successor(const tctx *t, uint64_t target)
+{
+    for (int k = 0; k < t->nsucc; k++) if (t->succ[k].pc == target && (t->succ[k].idx == t->idx || t->succ[k].idx == t->n)) return k;
+    for (int k = 0; k < t->nsucc; k++) if (t->succ[k].pc == target) return k;
+    return -1;
+}
+/* the first run of the direct exit at site: cpu.pc and the site for the dispatcher, which chains it */
+static void exit_stub_inline(tctx *t, size_t j, uint64_t target, bool cold)
+{
+    x_patch32(&t->b, j, xb_len(&t->b));
+    gaddr(t, RAX, target);
+    x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_PC), RAX);
+    if (t->mapped_text) {
+        x_mov_mi(&t->b, 8, xm(RBX, CPU_OFF_SCRATCH0), 0);
+    } else {
+        x_lea_rip(&t->b, RCX, t->b.start + j + cold);
+        x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_SCRATCH0), RCX);
+    }
+    exit_with(t, HAO_EXIT_BRANCH);
+}
+/* the rel32 at j is a direct exit to target; cold: to be patched to its ordinary entry */
+static void exit_site(tctx *t, size_t j, uint64_t target, bool cold)
+{
+    if (t->links) {
+        if (t->nlinks == t->caplinks) {
+            t->caplinks = t->caplinks ? 2 * t->caplinks : 1024;
+            t->links = hao_alloc_check(realloc(t->links, (size_t)t->caplinks * sizeof *t->links), "AOT branch links");
+        }
+        t->links[t->nlinks].site = (uint32_t)j | (cold && t->warm);
+        t->links[t->nlinks].target = target;
+        t->nlinks++;
+    }
+    if (t->warm && t->ncold < MAX_COLD) {
+        t->cold[t->ncold++] = (struct cold_part){.site = (uint32_t)j | cold, .at = -1, .kind = COLD_EXIT, .idx = (uint8_t)t->idx, .pos = FCMP_POS(t), .fl = t->in_eflags && t->dirty, .target = target};
+        return;
+    }
+    exit_stub_inline(t, j, target, cold);
+}
+/* LOCAL: does the block hand its registers over at successor k? */
+static bool carried(const tctx *t, int k) { return t->cells || t->succ[k].pc <= t->first + 4u * (unsigned)t->succ[k].idx; }
+static bool regs_ready(const tctx *t, uint64_t map)
+{
+    for (int s = 0; s < RC_SLOTS; s++) if (map_reg(map, s) != 0xff && t->rc_slot[map_reg(map, s)] != s) return false;
+    return true;
+}
+/* LOCAL ADDITION: a conditional branch to target on EFLAGS cc, in a block made by the JIT. Forward in an image the branch is
+ * itself the exit that is chained: to the second entry when the registers are where it wants them, else to the ordinary one.
+ * Any other goes through a part behind the block (COLD_SIDE), which moves registers and saves NZCV as exit_direct does. */
+static void branch_on(tctx *t, int cc, uint64_t target)
+{
+    int k = successor(t, target);
+    if (!t->cells && im_has_code(t->im, target) && !(t->in_eflags && t->dirty && exit_live(t, target))) {
+        bool ready = regs_ready(t, t->succ[k].map);
+        if (ready || !carried(t, k)) {
+            xren_freeze(&t->b); x_nopn(&t->b, (int)((2 - xb_len(&t->b)) & 3));
+            size_t j = x_jcc32(&t->b, cc);
+            ST(st_sites);
+            exit_site(t, j, target, !ready);
+            return;
+        }
+    }
+    size_t j = x_jcc32(&t->b, cc);
+    rc_state regs = rc_save(t);
+    memcpy(&t->sides[t->nsides], &regs, sizeof regs);
+    t->cold[t->ncold++] = (struct cold_part){.site = (uint32_t)j, .at = -1, .kind = COLD_SIDE, .idx = (uint8_t)t->idx, .pos = FCMP_POS(t), .side = (uint8_t)t->nsides++,
+                                             .fl = t->in_eflags && t->dirty, .in = t->in_eflags, .target = target};
+}
 static void exit_direct(tctx *t, uint64_t target)
 {
+    if (t->im && t->im->generated && t->cells) { exit_cell(t, target); return; }
+    if (t->im && t->im->generated) {
+        /* LOCAL: generated code may change, and a patched branch could not be taken back: through the jump cache */
+        fl_materialize(t);
+        gaddr(t, RAX, target);
+        exit_indirect(t, 3 /* DX_OTHER */);
+        return;
+    }
     if (t->in_eflags && t->dirty) {
         ST(st_fl_exits);
         if (exit_live(t, target)) fl_materialize(t);
         else ST(st_fl_unsaved);
+    }
+    bool cold = !t->warm || t->cells || !im_has_code(t->im, target);     /* LOCAL: must be patched to the ordinary entry: bit 0 of the site */
+    if (!cold) {
+        int k = successor(t, target);
+        exit_regs(t, k >= 0 ? t->succ[k].map : entry_map_at(t->im, target));
     }
     /* layout: jmp rel32 -> stub ; stub: mov rax,target; mov [pc],rax; mov eax,BRANCH; jmp exit
      * hao_jit_run_block rewrites the rel32 while other threads may be
@@ -1139,30 +1805,52 @@ static void exit_direct(tctx *t, uint64_t target)
      * field is 4-aligned: every block starts 16-aligned (JIT, AOT blob and
      * its load address, oracle scratch), so an offset in the buffer has
      * the alignment of the final address. */
+    xren_freeze(&t->b);
     x_nopn(&t->b, (int)((3 - xb_len(&t->b)) & 3));
     size_t j = x_jmp32(&t->b);
     ST(st_sites);
     if (j & 3) ST(st_sites_unaligned);
-    size_t stub = xb_len(&t->b);
-    x_patch32(&t->b, j, stub);
-    if (t->links) {
-        if (t->nlinks == t->caplinks) {
-            t->caplinks = t->caplinks ? 2 * t->caplinks : 1024;
-            t->links = hao_alloc_check(realloc(t->links, (size_t)t->caplinks * sizeof *t->links), "AOT branch links");
+    exit_site(t, j, target, cold);
+}
+/* LOCAL: what a block needs rarely, behind its code: the first run of a direct exit (before it is chained). hao_jit_locate finds
+ * the instruction a part belongs to in t->cold. */
+static void exit_direct(tctx *t, uint64_t target);
+static void cold_help(tctx *t, uint32_t insn, int k, uint64_t pc);
+static void cold_parts(tctx *t)
+{
+    int idx = t->idx;
+    vc_reset(t);
+    rc_reset(t);
+    for (int k = 0; k < t->ncold; k++) {
+        struct cold_part *c = &t->cold[k];
+        if (t->b.ren) { xren_next(&t->b, 0); xren_forget(&t->b); }
+        c->at = (int32_t)xb_len(&t->b);
+        if (c->kind == COLD_HELP) {
+            t->idx = c->idx;
+            cold_help(t, c->site, c->side, t->first + 4u * c->idx);
+            rc_reset(t);
+            vc_reset(t);
+            continue;
         }
-        t->links[t->nlinks].site = (uint32_t)j;
-        t->links[t->nlinks].target = target;
-        t->nlinks++;
+        if (c->kind == COLD_SIDE) {
+            rc_state regs;
+            memcpy(&regs, &t->sides[c->side], sizeof regs);
+            x_patch32(&t->b, c->site, xb_len(&t->b));
+            rc_back(t, &regs);
+            t->idx = c->idx; t->in_eflags = c->in; t->dirty = c->fl;
+            exit_direct(t, c->target);
+            rc_reset(t);
+            continue;
+        }
+        size_t site = c->site & ~1u, back = xb_len(&t->b) + 5 - site;
+        if (back > 0x7fff) { exit_stub_inline(t, site, c->target, c->site & 1); continue; }
+        /* call exit_site_stub; .quad target | (distance to the site, cold) << 48: 13 bytes for 40 */
+        x_patch32(&t->b, site, xb_len(&t->b));
+        intptr_t rel = (intptr_t)exit_site_stub - ((intptr_t)t->b.p + t->wdelta + 5);
+        xb_u8(&t->b, 0xE8); xb_u32(&t->b, (uint32_t)(int32_t)rel);
+        xb_u64(&t->b, c->target | (uint64_t)(back << 1 | (c->site & 1)) << 48);
     }
-    gaddr(t, RAX, target);
-    x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_PC), RAX);
-    if (t->mapped_text) {
-        x_mov_mi(&t->b, 8, xm(RBX, CPU_OFF_SCRATCH0), 0);
-    } else {
-        x_lea_rip(&t->b, RCX, t->b.start + j);
-        x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_SCRATCH0), RCX);
-    }
-    exit_with(t, HAO_EXIT_BRANCH);
+    t->idx = idx;
 }
 
 /* Dispatch counters (--stats with AOT off, hao_opt.no_aot): every indirect exit by kind, and
@@ -1197,8 +1885,7 @@ static void exit_indirect(tctx *t, int kind)
      *   rdx = (pc & (SLOTS - 1) << 2), twice the slot's offset / 4: the
      *   probe stub stores to the same slot.
      */
-    x_mov_st(&t->b, 8, xm(RBX, CPU_OFF_PC), RAX);
-    x_mov_rr(&t->b, 0, RDX, RAX);
+    x_mov_rr(&t->b, 0, RDX, RAX);   /* LOCAL: cpu.pc is stored by whoever needs it: probe_stub, dropped_stub */
     x_alu_ri(&t->b, XAND, 0, RDX, (int32_t)((HAO_JIT_JC_SLOTS - 1) << 2));
     x_mov_ld(&t->b, 8, RCX, xmi(R12, RDX, 2, 0));
     x_alu_rm(&t->b, XCMP, 1, RAX, xm(RCX, 0));
@@ -1209,12 +1896,19 @@ static void exit_indirect(tctx *t, int kind)
     x_jmp_m(&t->b, xm(RBX, CPU_OFF_RT_PROBE));
 }
 
+#ifdef HAO_PROFILE
+static unsigned pf_left;                 /* instructions left to the interpreter so far (profile.inc hao_profile_cover) */
+#endif
 static void helper(tctx *t, uint32_t insn, uint64_t pc, bool declined)
 {
+#ifdef HAO_PROFILE
+    pf_left += !declined;
+#endif
     rc_reset(t);   /* the interpreter may write any register; the call clobbers r9-r11 */
+    vc_reset(t);
     fl_materialize(t);
     t->in_eflags = false;
-    x_mov_rr(&t->b, 1, RDI, RBX);
+    x_lea(&t->b, 1, RDI, xm(RBX, 0));
     x_mov_ri(&t->b, RSI, a64_helper_descriptor(insn));
     gaddr(t, RDX, pc);
     x_mov_ri(&t->b, RCX, declined);  /* fourth ABI argument; descriptor unchanged */
@@ -1305,6 +1999,14 @@ static uint32_t rc_writes(uint32_t i)
     return 0;
 }
 
+/* LOCAL: B.cond (that may go either way), CBZ, CBNZ, TBZ, TBNZ, and where it goes */
+static bool cond_branch(uint32_t i, uint64_t pc, uint64_t *target)
+{
+    if ((i & 0x7E000000) == 0x36000000) { *target = pc + (uint64_t)(sext(BITS(i, 18, 5), 14) * 4); return true; }
+    if ((i & 0x7E000000) != 0x34000000 && ((i & 0xFF000000) != 0x54000000 || BITS(i, 3, 0) >= 14)) return false;
+    *target = pc + (uint64_t)(sext(BITS(i, 23, 5), 19) * 4);
+    return true;
+}
 static bool is_block_end(uint32_t i)
 {
     if ((i & 0x7C000000) == 0x14000000) return true;   /* B/BL */
@@ -1338,7 +2040,7 @@ static bool peek_insn(const tctx *t, uint64_t pc, uint32_t *insn)
         *insn = t->win[(pc - t->win_base) / 4];
         return true;
     }
-    if (!t->im || !im_has_code(t->im, pc)) return false;
+    if (!t->im || t->im->generated || !im_has_code(t->im, pc)) return false;   /* what follows a generated block may change alone */
     memcpy(insn, hao_code_ptr_im(t->im, pc), 4);
     return true;
 }
@@ -1407,15 +2109,20 @@ static bool t_addsub_imm(tctx *t, uint32_t i)
     if (BITS(i, 25, 23) != 2) return false;
     if (!S) {
         if (!imm && sf && rc_copy(t, rd, rn)) return true;          /* MOV to or from SP */
-        int src = rc_src(t, RAX, rn, true), d = rc_dst(t, rd, RAX, true);
+        int src = rc_src(t, RAX, rn, true), d = rc_dst_one(t, rd, RAX, true);
         if (imm) x_lea(&t->b, sf, d, xm(src, op ? -imm : imm));
         else if (!sf || d != src) x_mov_rr(&t->b, sf, d, src);
         stx(t, rd, d, true);
         return true;
     }
-    int d = rc_dst(t, rd, RAX, false);
-    ldx(t, d, rn, sf, true);
+    if (op && rd == 31) {      /* LOCAL: CMP without a copy */
+        x_alu_ri(&t->b, XCMP, sf, rc_src(t, RAX, rn, true), imm);
+        fl_defined(t);
+        return true;
+    }
+    int d = rc_dst_from(t, rd, rn, sf, -1, false, true);
     x_alu_ri(&t->b, op ? XSUB : XADD, sf, d, imm);
+    rc_drop(t, rd);
     if (!op) x_cmc(&t->b);
     fl_defined(t);
     stx(t, rd, d, false);
@@ -1434,7 +2141,7 @@ static bool t_addsub_shift(tctx *t, uint32_t i)
     unsigned rd = BITS(i, 4, 0), rn = BITS(i, 9, 5), rm = BITS(i, 20, 16), type = BITS(i, 23, 22), amt = BITS(i, 15, 10);
     if (type == 3 || (!sf && amt >= 32)) return false;
     if (!S && !op && (amt == 0 || (type == 0 && amt <= 3))) {      /* flag-free ADD via lea */
-        int n = rc_src(t, RAX, rn, false), m = rc_src(t, RCX, rm, false), d = rc_dst(t, rd, RAX, false);
+        int n = rc_src(t, RAX, rn, false), m = rc_src(t, RCX, rm, false), d = rc_dst_one(t, rd, RAX, false);
         x_lea(&t->b, sf, d, xmi(n, m, 1 << amt, 0));                /* a 32-bit lea uses the low halves */
         stx(t, rd, d, false);
         return true;
@@ -1446,9 +2153,14 @@ static bool t_addsub_shift(tctx *t, uint32_t i)
         ldx(t, RCX, rm, sf, false);
         shift_host(t, RCX, sf, type, amt);
     }
-    int d = rc_dst(t, rd, RAX, false);
-    ldx(t, d, rn, sf, false);
+    if (S && op && rd == 31) {
+        x_alu_rr(&t->b, XCMP, sf, rc_src(t, RAX, rn, false), m);
+        fl_defined(t);
+        return true;
+    }
+    int d = rc_dst_from(t, rd, rn, sf, m, false, false);
     x_alu_rr(&t->b, op ? XSUB : XADD, sf, d, m);
+    rc_drop(t, rd);
     if (S) { if (!op) x_cmc(&t->b); fl_defined(t); }
     stx(t, rd, d, false);
     return true;
@@ -1461,24 +2173,16 @@ static bool t_addsub_ext(tctx *t, uint32_t i)
     if (sh > 4 || BITS(i, 23, 22)) return false;
     bool lea = !S && !op && sh <= 3;
     if (!S && !lea) fl_clobber(t);
-    if (rm == 31) x_mov_ri(&t->b, RCX, 0);
-    else switch (opt) {
-    case 0: x_mov_ld(&t->b, 1, RCX, XR(rm)); break;
-    case 1: x_mov_ld(&t->b, 2, RCX, XR(rm)); break;
-    case 2: x_mov_ld(&t->b, 4, RCX, XR(rm)); break;
-    case 3: case 7: x_mov_ld(&t->b, 8, RCX, XR(rm)); break;
-    case 4: x_movs_ld(&t->b, 1, 1, RCX, XR(rm)); break;
-    case 5: x_movs_ld(&t->b, 2, 1, RCX, XR(rm)); break;
-    default: x_movs_ld(&t->b, 4, 1, RCX, XR(rm)); break;
-    }
+    int m = rc_extended(t, rm, opt);
+    if (m != RCX && sh && !lea) { x_mov_rr(&t->b, 1, RCX, m); m = RCX; }
     ldx(t, RAX, rn, sf, true);
     if (lea) {
-        x_lea(&t->b, sf, RAX, xmi(RAX, RCX, 1 << sh, 0));
+        x_lea(&t->b, sf, RAX, xmi(RAX, m, 1 << sh, 0));
         stx(t, rd, RAX, true);
         return true;
     }
     if (sh) x_shift_ri(&t->b, XSHL, 1, RCX, (uint8_t)sh);
-    x_alu_rr(&t->b, op ? XSUB : XADD, sf, RAX, RCX);
+    x_alu_rr(&t->b, op ? XSUB : XADD, sf, RAX, m);
     if (S) { if (!op) x_cmc(&t->b); fl_defined(t); stx(t, rd, RAX, false); }
     else stx(t, rd, RAX, true);
     return true;
@@ -1498,11 +2202,17 @@ static bool t_logical_imm(tctx *t, uint32_t i)
         return true;
     }
     if (opc != 3) fl_clobber(t);
-    int d = rc_dst(t, rd, RAX, opc != 3);
-    ldx(t, d, rn, sf, false);
+    if (opc == 3 && rd == 31 && (!sf || (int64_t)imm == (int32_t)imm)) {     /* LOCAL: TST without a copy */
+        x_test_ri(&t->b, sf, rc_src(t, RAX, rn, false), (int32_t)imm);
+        x_stc(&t->b);
+        fl_defined(t);
+        return true;
+    }
+    int d = rc_dst_from(t, rd, rn, sf, -1, opc != 3, false);
     static const int ops[4] = {XAND, XOR_, XXOR, XAND};
     if (!sf || (int64_t)imm == (int32_t)imm) x_alu_ri(&t->b, ops[opc], sf, d, (int32_t)imm);
     else { x_mov_ri(&t->b, RCX, imm); x_alu_rr(&t->b, ops[opc], sf, d, RCX); }
+    rc_drop(t, rd);
     if (opc == 3) { x_stc(&t->b); fl_defined(t); stx(t, rd, d, false); }
     else stx(t, rd, d, true);
     return true;
@@ -1539,9 +2249,9 @@ static bool t_logical_shift(tctx *t, uint32_t i)
         shift_host(t, RCX, sf, type, amt);
         if (N) x_unary(&t->b, XNOT, sf, RCX);
     }
-    int d = rc_dst(t, rd, RAX, false);
-    ldx(t, d, rn, sf, false);
+    int d = rc_dst_from(t, rd, rn, sf, m, false, false);
     x_alu_rr(&t->b, ops[opc], sf, d, m);
+    rc_drop(t, rd);
     if (opc == 3) { x_stc(&t->b); fl_defined(t); }
     stx(t, rd, d, false);
     return true;
@@ -1777,15 +2487,15 @@ static bool t_bitfield(tctx *t, uint32_t i)
     if (opc == 1) return t_bfm(t, i);
     /* flag-free fast paths */
     if (immr == 0 && opc == 2 && (imms == 7 || imms == 15)) {        /* UXTB/UXTH */
-        x_mov_ld(&t->b, imms == 7 ? 1 : 2, RAX, XR(rn));
-        if (rn == 31) x_mov_ri(&t->b, RAX, 0);
-        stx(t, rd, RAX, false);
+        int s = rc_extended(t, rn, imms == 7 ? 0 : 1), d = rc_dst(t, rd, RCX, false);     /* LOCAL: from the cached value */
+        if (d != s) x_mov_rr(&t->b, 0, d, s);
+        stx(t, rd, d, false);
         return true;
     }
     if (immr == 0 && opc == 0 && (imms == 7 || imms == 15 || (imms == 31 && sf))) { /* SXTB/SXTH/SXTW */
-        if (rn == 31) x_mov_ri(&t->b, RAX, 0);
-        else x_movs_ld(&t->b, imms == 7 ? 1 : imms == 15 ? 2 : 4, sf, RAX, XR(rn));
-        stx(t, rd, RAX, false);
+        int s = rc_extended(t, rn, imms == 7 ? 4 : imms == 15 ? 5 : 6), d = rc_dst(t, rd, RCX, false);
+        if (d != s || !sf) x_mov_rr(&t->b, sf, d, s);              /* a 32-bit result has no upper half */
+        stx(t, rd, d, false);
         return true;
     }
     if (opc == 2 && imms == W - 1 && immr == 0) {                    /* plain move */
@@ -1794,25 +2504,27 @@ static bool t_bitfield(tctx *t, uint32_t i)
         return true;
     }
     fl_clobber(t);
-    ldx(t, RAX, rn, sf, false);
+    const int d = rc_dst(t, rd, RAX, false);                         /* LOCAL: computed in its slot */
+    ldx(t, d, rn, sf, false);
     if (imms >= immr) {
         unsigned width = imms - immr + 1;
         if (opc == 2) {  /* UBFX / LSR */
-            if (immr) x_shift_ri(&t->b, XSHR, sf, RAX, (uint8_t)immr);
-            if (width < W - immr) {
-                x_shift_ri(&t->b, XSHL, sf, RAX, (uint8_t)(W - width));
-                x_shift_ri(&t->b, XSHR, sf, RAX, (uint8_t)(W - width));
+            if (immr) x_shift_ri(&t->b, XSHR, sf, d, (uint8_t)immr);
+            if (width < W - immr && width < 32) x_alu_ri(&t->b, XAND, 0, d, (int32_t)((1u << width) - 1));
+            else if (width < W - immr) {
+                x_shift_ri(&t->b, XSHL, sf, d, (uint8_t)(W - width));
+                x_shift_ri(&t->b, XSHR, sf, d, (uint8_t)(W - width));
             }
         } else {         /* SBFX / ASR */
-            if (W - 1 - imms) x_shift_ri(&t->b, XSHL, sf, RAX, (uint8_t)(W - 1 - imms));
-            if (W - 1 - imms + immr) x_shift_ri(&t->b, XSAR, sf, RAX, (uint8_t)(W - 1 - imms + immr));
+            if (W - 1 - imms) x_shift_ri(&t->b, XSHL, sf, d, (uint8_t)(W - 1 - imms));
+            if (W - 1 - imms + immr) x_shift_ri(&t->b, XSAR, sf, d, (uint8_t)(W - 1 - imms + immr));
         }
     } else {
         unsigned width = imms + 1, shift = W - immr;
-        x_shift_ri(&t->b, XSHL, sf, RAX, (uint8_t)(W - width));
-        if (W - width - shift) x_shift_ri(&t->b, opc == 2 ? XSHR : XSAR, sf, RAX, (uint8_t)(W - width - shift));
+        x_shift_ri(&t->b, XSHL, sf, d, (uint8_t)(W - width));
+        if (W - width - shift) x_shift_ri(&t->b, opc == 2 ? XSHR : XSAR, sf, d, (uint8_t)(W - width - shift));
     }
-    stx(t, rd, RAX, false);
+    stx(t, rd, d, false);
     return true;
 }
 
@@ -1843,8 +2555,7 @@ static bool t_csel(tctx *t, uint32_t i)
     if (inv) x_unary(&t->b, XNOT, sf, RAX);
     if (op2) x_lea(&t->b, sf, RAX, xm(RAX, 1));
     if (cond >= 14) { ldx(t, RAX, rn, sf, false); stx(t, rd, RAX, false); return true; }
-    ldx(t, RCX, rn, sf, false);
-    x_cmov_rr(&t->b, a64_cond_to_xcc(cond), sf, RAX, RCX);
+    x_cmov_rr(&t->b, a64_cond_to_xcc(cond), sf, RAX, rc_src(t, RCX, rn, false));
     if (!sf) x_mov_rr(&t->b, 0, RAX, RAX);
     stx(t, rd, RAX, false);
     return true;
@@ -1936,6 +2647,7 @@ static bool t_dp3(tctx *t, uint32_t i)
     }
 }
 
+static bool t_crc32(tctx *t, unsigned rd, unsigned rn, unsigned rm, unsigned log);      /* jit_simd.inc */
 static bool t_dp2(tctx *t, uint32_t i)
 {
     int sf = BIT(i, 31);
@@ -1979,7 +2691,8 @@ static bool t_dp2(tctx *t, uint32_t i)
         stx(t, rd, RAX, false);
         return true;
     }
-    if (opc < 8 || opc > 11) return false;                 /* shifts; CRC32 (IEEE), pacga via helper */
+    if (opc >= 16 && opc <= 19 && (opc == 19) == (sf == 1)) return t_crc32(t, rd, rn, rm, opc & 3);
+    if (opc < 8 || opc > 11) return false;                 /* shifts; pacga via helper */
     static const int ops[4] = {XSHL, XSHR, XSAR, XROR};
     fl_clobber(t);
     ldx(t, RCX, rm, sf, false);
@@ -2090,6 +2803,25 @@ static void zext(tctx *t, int host, int bytes)
  * retry lock cmpxchg, as the interpreter does. Rt gets the old value
  * zero-extended.
  */
+/* LOCAL: LDAPUR{,B,H,SB,SH,SW} and STLUR{,B,H}: LDAPR and STLR with an offset. An x86 load is an acquire; the store
+ * goes through xchg as STLR's does, since a later LDAR must not pass it. */
+static bool t_ordered_unscaled(tctx *t, uint32_t i)
+{
+    unsigned size = BITS(i, 31, 30), opc = BITS(i, 23, 22), rt = BITS(i, 4, 0), rn = BITS(i, 9, 5);
+    int32_t off = (int32_t)sext(BITS(i, 20, 12), 9);
+    if (opc >= 2 && size + (opc == 3) > 2) return false;
+    xmem m = xm(rc_src(t, RAX, rn, true), off);
+    if (!opc) {
+        ldx(t, RDX, rt, 1, false);
+        x_xchg_mr(&t->b, 1 << size, m, RDX);
+        return true;
+    }
+    int d = rc_dst_one(t, rt, RDX, false);
+    if (opc == 1) x_mov_ld(&t->b, 1 << size, d, m);
+    else x_movs_ld(&t->b, 1 << size, opc == 2, d, m);
+    stx(t, rt, d, false);
+    return true;
+}
 static bool t_atomic(tctx *t, uint32_t i)
 {
     int bytes = 1 << BITS(i, 31, 30);
@@ -2126,7 +2858,7 @@ static bool t_atomic(tctx *t, uint32_t i)
     else x_mov_ld(&t->b, op >= 6 ? bytes : 8, RSI, XR(rs));
     if (op == 1) x_unary(&t->b, XNOT, 1, RSI);                    /* LDCLR: and with the complement */
     x_mov_ld(&t->b, bytes, RAX, xm(RCX, 0));
-    size_t loop = xb_len(&t->b);
+    size_t loop = x_label(&t->b, false);
     if ((op == 4 || op == 5) && bytes < 8) x_movsx_rr(&t->b, bytes, 1, RDX, RAX);
     else x_mov_rr(&t->b, 1, RDX, RAX);
     switch (op) {
@@ -2141,6 +2873,7 @@ static bool t_atomic(tctx *t, uint32_t i)
     }
     }
     x_lock_cmpxchg(&t->b, bytes, xm(RCX, 0), RDX);               /* a failure reloads al/ax/eax/rax */
+    x_back(&t->b, loop);
     x_patch8(&t->b, x_jcc8(&t->b, XCC_NE), loop);
     stx(t, rt, RAX, false);
     return true;
@@ -2180,7 +2913,7 @@ static bool t_ldst_reg(tctx *t, uint32_t i)
         case 0: kind = 0; break;
         case 1: kind = 1; break;
         case 2: if (size == 3) /* PRFM/PRFUM: no-op; the writeback forms are UNDEFINED */
-                    return BIT(i, 24) || (!BIT(i, 21) && BITS(i, 11, 10) == 0);
+                    return BIT(i, 24) || (!BIT(i, 21) && BITS(i, 11, 10) == 0) || (BIT(i, 21) && BITS(i, 11, 10) == 2 && BIT(i, 14));   /* LOCAL: and with a register offset */
                 kind = 2; break;
         default: if (size >= 2) return false; kind = 3; break;
         }
@@ -2201,85 +2934,74 @@ static bool t_ldst_reg(tctx *t, uint32_t i)
     } else if (BITS(i, 11, 10) == 2) {
         unsigned rm = BITS(i, 20, 16), opt = BITS(i, 15, 13), S = BIT(i, 12);
         if (!(opt & 2)) return false;
-        if (rm == 31) x_mov_ri(&t->b, RCX, 0);
-        else if (opt == 2) x_mov_ld(&t->b, 4, RCX, XR(rm));
-        else if (opt == 6) x_movs_ld(&t->b, 4, 1, RCX, XR(rm));
-        else x_mov_ld(&t->b, 8, RCX, XR(rm));
+        int index = rc_extended(t, rm, opt);
         int scale = S ? bytes : 1;
-        if (scale == 16) { x_lea(&t->b, 1, RCX, xmi(XNONE, RCX, 8, 0)); scale = 2; }   /* index * 16, EFLAGS untouched */
-        m = xmi(base, RCX, scale, 0);
+        if (scale == 16) { x_lea(&t->b, 1, RCX, xmi(XNONE, index, 8, 0)); index = RCX; scale = 2; }   /* index * 16, EFLAGS untouched */
+        m = xmi(base, index, scale, 0);
     } else {
         return false;   /* SIMD encodings of the atomics/LDRAA space: UNDEFINED, helper */
     }
     if (V) {
         if (kind) {
+            int s = t->warm && (bytes == 8 || bytes == 4) ? vc_new(t) : -1, x = s < 0 ? 0 : 2 + s;     /* LOCAL: stays there */
             if (bytes == 16) x_movdqu_ld(&t->b, 0, m);
-            else if (bytes == 8) x_movq_ld(&t->b, 0, m);
-            else if (bytes == 4) x_movd_ld(&t->b, 0, m);
+            else if (bytes == 8) x_movq_ld(&t->b, x, m);
+            else if (bytes == 4) x_movd_ld(&t->b, x, m);
             else { x_mov_ld(&t->b, bytes, RDX, m); x_sse_rr(&t->b, 0x66, 0x6E, 0, 0, RDX); }
-            x_movdqu_st(&t->b, xm(RBX, CPU_OFF_V(rt)), 0);
+            x_movdqu_st(&t->b, xm(RBX, CPU_OFF_V(rt)), x);
+            if (s >= 0) vc_bind(t, rt, s, bytes == 8);
         } else {
-            x_movdqu_ld(&t->b, 0, xm(RBX, CPU_OFF_V(rt)));
+            int s = t->warm && (bytes == 8 || bytes == 4) ? vc_find(t, rt, bytes == 8) : -1, x = s < 0 ? 0 : 2 + s;     /* LOCAL */
+            if (s < 0) x_movdqu_ld(&t->b, 0, xm(RBX, CPU_OFF_V(rt)));
             if (bytes == 16) x_movdqu_st(&t->b, m, 0);
-            else if (bytes == 8) x_movq_st(&t->b, m, 0);
-            else if (bytes == 4) x_movd_st(&t->b, m, 0);
+            else if (bytes == 8) x_movq_st(&t->b, m, x);
+            else if (bytes == 4) x_movd_st(&t->b, m, x);
             else { x_sse_rr(&t->b, 0x66, 0x7E, 0, 0, RDX); x_mov_st(&t->b, bytes, m, RDX); }
         }
     } else if (kind == 0) {
         x_mov_st(&t->b, bytes, m, rc_src(t, RDX, rt, false));
     } else {
-        int d = rc_dst(t, rt, RDX, false);
+        int d = rc_dst_one(t, rt, RDX, false);
         if (kind == 1) x_mov_ld(&t->b, bytes, d, m);
         else x_movs_ld(&t->b, bytes, kind == 2, d, m);
         stx(t, rt, d, false);
     }
-    if (wb) { int d = rc_dst(t, rn, RAX, true); x_lea(&t->b, 1, d, xm(base, wboff)); stx(t, rn, d, true); }
+    if (wb) { int d = rc_dst_one(t, rn, RAX, true); x_lea(&t->b, 1, d, xm(base, wboff)); stx(t, rn, d, true); }
     return true;
 }
 
 /*
  * LDP/STP of two X registers at a 16-byte aligned address is one 16-byte
  * single-copy-atomic access (FEAT_LSE2), which arm64e code relies on for
- * 128-bit atomics and seqlocks. Emit it as movdqa (atomic on AVX CPUs, see
- * x86.h). SP is 16-byte aligned whenever it is a base (the architecture
- * checks it), so for SP-based pairs the alignment is known here; otherwise
- * it is tested at run time without touching EFLAGS: the address is copied
- * into xmm1, shifted left by 60 (psllq), copied back to rcx and tested with
- * jrcxz. The address is base + disp; the pair is r1/r2 (loaded into them,
- * or the data to store). r1 and r2 are not rcx or rdi, nor the base of a load.
+ * 128-bit atomics and seqlocks; at any other address each half that lies in one 16-byte granule is one.
+ * LOCAL: a single 16-byte move does both: aligned it is atomic on AVX CPUs (x86.h), and otherwise no half
+ * is torn, as an unaligned access is split at a cache line at most (tests/pairs.c). It was a test of the address and
+ * two ways, 48 bytes. `frame`: saving or restoring a function's registers, which no other thread reads as a pair: two
+ * plain moves, whose values the next 8-byte access gets without waiting. r1/r2 are loaded into, or hold the data to store.
  */
-static void pair128(tctx *t, bool load, int base, int32_t disp, bool sp_base, int r1, int r2)
+static void pair128(tctx *t, bool load, int base, int32_t disp, bool frame, int r1, int r2, unsigned rt, unsigned rt2)
 {
-    xmem m = xm(RDI, 0);
-    x_lea(&t->b, 1, RDI, xm(base, disp));
-    size_t to_aligned = 0, to_done = 0;
-    if (sp_base && (disp & 15)) {
-        if (load) { x_mov_ld(&t->b, 8, r1, m); x_mov_ld(&t->b, 8, r2, xm(RDI, 8)); }
-        else { x_mov_st(&t->b, 8, m, r1); x_mov_st(&t->b, 8, xm(RDI, 8), r2); }
-        return;
-    }
-    if (!sp_base) {
-        x_sse_rr(&t->b, 0x66, 0x6E, 1, 1, RDI);                 /* movq xmm1, rdi */
-        x_psllq_ri(&t->b, 1, 60);
-        x_sse_rr(&t->b, 0x66, 0x7E, 1, 1, RCX);                 /* movq rcx, xmm1 */
-        to_aligned = x_jrcxz8(&t->b);
-        if (load) { x_mov_ld(&t->b, 8, r1, m); x_mov_ld(&t->b, 8, r2, xm(RDI, 8)); }
-        else { x_mov_st(&t->b, 8, m, r1); x_mov_st(&t->b, 8, xm(RDI, 8), r2); }
-        to_done = x_jmp8(&t->b);
-        x_patch8(&t->b, to_aligned, xb_len(&t->b));
-    }
-    if (load) {
-        x_movdqa_ld(&t->b, 0, m);
+    xmem m = xm(base, disp);
+    if (frame) {
+        if (load) { x_mov_ld(&t->b, 8, r1, m); x_mov_ld(&t->b, 8, r2, xm(base, disp + 8)); }
+        else { x_mov_st(&t->b, 8, m, r1); x_mov_st(&t->b, 8, xm(base, disp + 8), r2); }
+    } else if (load) {
+        x_movdqu_ld(&t->b, 0, m);
+        rc_drop(t, rt); rc_drop(t, rt2);                        /* their slots are written now */
         x_sse_rr(&t->b, 0x66, 0x7E, 1, 0, r1);                  /* movq r1, xmm0 */
-        x_sse_rr(&t->b, 0x66, 0x6D, 0, 0, 0);                   /* punpckhqdq xmm0, xmm0 */
-        x_sse_rr(&t->b, 0x66, 0x7E, 1, 0, r2);                  /* movq r2, xmm0 */
+        x_pextrq(&t->b, r2, 0);
     } else {
         x_sse_rr(&t->b, 0x66, 0x6E, 1, 0, r1);                  /* movq xmm0, r1 */
-        x_sse_rr(&t->b, 0x66, 0x6E, 1, 1, r2);                  /* movq xmm1, r2 */
-        x_sse_rr(&t->b, 0x66, 0x6C, 0, 0, 1);                   /* punpcklqdq xmm0, xmm1 */
-        x_movdqa_st(&t->b, m, 0);
+        x_pinsrq(&t->b, 0, r2);
+        x_movdqu_st(&t->b, m, 0);
     }
-    if (!sp_base) x_patch8(&t->b, to_done, xb_len(&t->b));
+}
+/* LOCAL: a function saving or restoring its registers. A DMB next to it says that the pair is somebody's atomic. */
+static bool frame_pair(const tctx *t, unsigned rn, unsigned rt, unsigned rt2)
+{
+    if (rn != 31 || rt < 19 || rt2 < 19 || rt == 31 || rt2 == 31) return false;
+    int k = t->idx;
+    return !(k && (t->insns[k - 1] & 0xFFFFF0FF) == 0xD50330BF) && !(k + 1 < t->n && (t->insns[k + 1] & 0xFFFFF0FF) == 0xD50330BF);
 }
 
 static bool t_ldst_pair(tctx *t, uint32_t i)
@@ -2299,34 +3021,32 @@ static bool t_ldst_pair(tctx *t, uint32_t i)
     int rb = rc_src(t, RAX, rn, true);
     int32_t base = type == 1 ? 0 : off;
     if (!V && bytes == 8) {
-        if (L && rn == 31 && !(base & 15)) {
-            /* SP already guarantees alignment. Keep the single atomic
-             * 16-byte read, then write its lanes straight to guest state.
-             * No address copy, GPR extraction or high-lane shuffle needed.
-             * Both destinations remain unchanged if the load faults. */
-            x_movdqa_ld(&t->b, 0, xm(rb, base));
-            rc_drop(t, rt);
-            rc_drop(t, rt2);
-            if (rt != 31) x_movq_st(&t->b, XR(rt), 0);
-            if (rt2 != 31) x_sse_rm(&t->b, 0x66, 0x17, 0, 0, XR(rt2)); /* movhpd */
-        } else {
-            int r1, r2;
-            if (L) { r1 = rc_dst(t, rt, RDX, false); r2 = rc_dst(t, rt2, RSI, false); }
-            else { r1 = rc_src(t, RDX, rt, false); r2 = rc_src(t, RSI, rt2, false); }
-            pair128(t, L, rb, base, rn == 31, r1, r2);
-            if (L) { stx(t, rt, r1, false); stx(t, rt2, r2, false); }
-        }
-        if (type == 1 || type == 3) { int d = rc_dst(t, rn, RAX, true); x_lea(&t->b, 1, d, xm(rb, off)); stx(t, rn, d, true); }
+        int r1, r2;
+        bool frame = frame_pair(t, rn, rt, rt2);
+        if (L && frame) { r1 = rc_dst(t, rt, RDX, false); r2 = rc_dst(t, rt2, RSI, false); }
+        else if (L) { r1 = rc_dst_one(t, rt, RDX, false); r2 = rc_dst_one(t, rt2, RSI, false); }     /* the address is read first */
+        else if (rt == 31 && rt2 == 31) {
+            x_sse_rr(&t->b, 0, 0x57, 0, 0, 0);                  /* xorps */
+            x_movdqu_st(&t->b, xm(rb, base), 0);
+            goto stored;
+        } else { r1 = rc_src(t, RDX, rt, false); r2 = rc_src(t, RSI, rt2, false); }
+        pair128(t, L, rb, base, frame, r1, r2, rt, rt2);
+        if (L) { stx(t, rt, r1, false); stx(t, rt2, r2, false); }
+    stored:
+        if (type == 1 || type == 3) { int d = rc_dst_one(t, rn, RAX, true); x_lea(&t->b, 1, d, xm(rb, off)); stx(t, rn, d, true); }
         return true;
     }
     int r1 = RDX, r2 = RSI;
+    const bool fp = V && L && t->warm && bytes <= 8;                  /* LOCAL: the values stay in xmm registers (jit_fp.inc) */
+    int v[2] = {0, 1};
+    if (fp) for (int k = 0; k < 2; k++) v[k] = 2 + vc_new(t);
     if (L && !V) { r1 = rc_dst(t, rt, RDX, false); r2 = rc_dst(t, rt2, RSI, false); }
     for (int k = 0; k < 2; k++) {
         unsigned r = k ? rt2 : rt;
         xmem m = xm(rb, base + k * bytes);
         if (V) {
             if (L) {
-                if (bytes == 16) x_movdqu_ld(&t->b, k, m); else if (bytes == 8) x_movq_ld(&t->b, k, m); else x_movd_ld(&t->b, k, m);
+                if (bytes == 16) x_movdqu_ld(&t->b, k, m); else if (bytes == 8) x_movq_ld(&t->b, v[k], m); else x_movd_ld(&t->b, v[k], m);
             } else {
                 x_movdqu_ld(&t->b, k, xm(RBX, CPU_OFF_V(r)));
                 if (bytes == 16) x_movdqu_st(&t->b, m, k); else if (bytes == 8) x_movq_st(&t->b, m, k); else x_movd_st(&t->b, m, k);
@@ -2339,10 +3059,13 @@ static bool t_ldst_pair(tctx *t, uint32_t i)
         }
     }
     if (L) {   /* write back after both loads (rt may alias rn) */
-        if (V) { x_movdqu_st(&t->b, xm(RBX, CPU_OFF_V(rt)), 0); x_movdqu_st(&t->b, xm(RBX, CPU_OFF_V(rt2)), 1); }
+        if (V) {
+            x_movdqu_st(&t->b, xm(RBX, CPU_OFF_V(rt)), v[0]); x_movdqu_st(&t->b, xm(RBX, CPU_OFF_V(rt2)), v[1]);
+            if (fp) { if (rt != rt2) vc_bind(t, rt, v[0] - 2, bytes == 8); vc_bind(t, rt2, v[1] - 2, bytes == 8); }
+        }
         else { stx(t, rt, r1, false); stx(t, rt2, r2, false); }
     }
-    if (type == 1 || type == 3) { int d = rc_dst(t, rn, RAX, true); x_lea(&t->b, 1, d, xm(rb, off)); stx(t, rn, d, true); }
+    if (type == 1 || type == 3) { int d = rc_dst_one(t, rn, RAX, true); x_lea(&t->b, 1, d, xm(rb, off)); stx(t, rn, d, true); }
     return true;
 }
 
@@ -2467,6 +3190,28 @@ static bool t_system(tctx *t, uint32_t i)
     }
     if ((i & 0xFFFFF0FF) == 0xD503309F) { if ((BITS(i, 11, 8) & 3) == 3) x_mfence(&t->b); return true; } /* DSB */
     if ((i & 0xFFFFF0FF) == 0xD50330DF) return true;                 /* ISB */
+    if ((i & 0xFFFFFFE0) == 0xD53B4200) {                            /* LOCAL: MRS NZCV */
+        fl_materialize(t);
+        t->in_eflags = t->dirty = false;
+        x_mov_ld(&t->b, 2, RCX, FLAGS);
+        x_mov_rr(&t->b, 0, RAX, RCX); x_shift_ri(&t->b, XSHR, 0, RAX, 12); x_alu_ri(&t->b, XAND, 0, RAX, 12);          /* N Z */
+        x_mov_rr(&t->b, 0, RDX, RCX); x_shift_ri(&t->b, XSHR, 0, RDX, 7); x_unary(&t->b, XNOT, 0, RDX);
+        x_alu_ri(&t->b, XAND, 0, RDX, 2); x_alu_ri(&t->b, XAND, 0, RCX, 1);                                             /* C, V */
+        x_alu_rr(&t->b, XOR_, 0, RAX, RDX); x_alu_rr(&t->b, XOR_, 0, RAX, RCX); x_shift_ri(&t->b, XSHL, 0, RAX, 28);
+        stx(t, BITS(i, 4, 0), RAX, false);
+        return true;
+    }
+    if ((i & 0xFFFFFFE0) == 0xD51B4200) {                            /* LOCAL: MSR NZCV */
+        t->in_eflags = t->dirty = false;
+        ldx(t, RAX, BITS(i, 4, 0), false, false);
+        x_shift_ri(&t->b, XSHR, 0, RAX, 28);
+        x_mov_rr(&t->b, 0, RCX, RAX); x_alu_ri(&t->b, XAND, 0, RCX, 12); x_shift_ri(&t->b, XSHL, 0, RCX, 12);          /* SF ZF */
+        x_mov_rr(&t->b, 0, RDX, RAX); x_unary(&t->b, XNOT, 0, RDX); x_alu_ri(&t->b, XAND, 0, RDX, 2);
+        x_shift_ri(&t->b, XSHL, 0, RDX, 7); x_alu_ri(&t->b, XAND, 0, RAX, 1);                                           /* CF OF */
+        x_alu_rr(&t->b, XOR_, 0, RAX, RCX); x_alu_rr(&t->b, XOR_, 0, RAX, RDX); x_alu_ri(&t->b, XOR_, 0, RAX, HAO_FL_BASE);
+        x_mov_st(&t->b, 8, FLAGS, RAX);
+        return true;
+    }
     if ((i & 0xFFFFFFE0) == 0xD53BD060) {                            /* MRS TPIDRRO_EL0 */
         x_mov_ld(&t->b, 8, RAX, xm(RBX, 0x118));
         stx(t, BITS(i, 4, 0), RAX, false);
@@ -2552,7 +3297,7 @@ static void fp_store_checked(tctx *t, unsigned rd, int dbl, uint32_t insn, uint6
     x_patch32(&t->b, nan, xb_len(&t->b));
     for (unsigned k = 0; k < ndecline; k++) x_patch32(&t->b, decline[k], xb_len(&t->b));
     helper(t, insn, pc, true);
-    if (!t->dry) st_helper--;
+    if (!t->dry && !t->ahead) st_helper--;
     x_patch32(&t->b, done, xb_len(&t->b));
 }
 
@@ -2598,7 +3343,7 @@ static void fp_maxmin(tctx *t, uint32_t i, uint64_t pc)
     x_patch32(&t->b, den[1], xb_len(&t->b));
     x_patch32(&t->b, nan, xb_len(&t->b));
     helper(t, i, pc, true);
-    if (!t->dry) st_helper--;                                   /* counted as native */
+    if (!t->dry && !t->ahead) st_helper--;                                   /* counted as native */
     x_patch32(&t->b, done, xb_len(&t->b));
 }
 
@@ -2655,7 +3400,7 @@ static void fp_to_int_z(tctx *t, uint32_t i, uint64_t pc)
     x_patch32(&t->b, out, xb_len(&t->b));
     x_patch32(&t->b, slow, xb_len(&t->b));
     helper(t, i, pc, true);
-    if (!t->dry) st_helper--;                                   /* counted as native */
+    if (!t->dry && !t->ahead) st_helper--;                                   /* counted as native */
     x_patch32(&t->b, done, xb_len(&t->b));
 }
 
@@ -2714,7 +3459,7 @@ static bool t_simd_fpconv(tctx *t, uint32_t i, uint64_t pc)
         size_t done = x_jmp32(&t->b);
         for (int k = 0; k < nslow; k++) x_patch32(&t->b, slow[k], xb_len(&t->b));
         helper(t, i, pc, true);
-        if (!t->dry) st_helper--;                               /* counted as native */
+        if (!t->dry && !t->ahead) st_helper--;                               /* counted as native */
         x_patch32(&t->b, done, xb_len(&t->b));
     }
     return true;
@@ -2732,8 +3477,84 @@ static bool t_half_scalar(tctx *t, uint32_t i, uint64_t pc);
 
 static void t_fccmp(tctx *t, uint32_t i, uint64_t pc);
 
+/* LOCAL: FJCVTZS Wd, Dn, JavaScript's ToInt32 (there is no other use of it, and no JavaScript without it: every number
+ * that must become an integer goes through here). In range it is CVTTSD2SI, which also raises IOC and IXC as ARM does;
+ * outside, the low 32 bits are taken from the bits of the number, since a second conversion would raise PE too. Z says
+ * that the number was an integer in range and not -0: then the result converts back to the same bits. A subnormal
+ * number takes the helper (FZ: IDC). */
+static void t_fjcvtzs(tctx *t, unsigned rd, unsigned rn, uint32_t insn, uint64_t pc)
+{
+    bool live = t->live_out[t->idx];
+    fl_clobber(t);
+    fp_load(t, 0, rn, 1);
+    x_sse_rr(&t->b, 0xF2, 0x2C, 0, RAX, 0);                      /* cvttsd2si eax, xmm0 */
+    x_alu_ri(&t->b, XCMP, 0, RAX, 1);
+    size_t big = x_jcc32(&t->b, XCC_O);                          /* 0x80000000: out of range, a NaN, or -2^31 */
+    x_test_rr(&t->b, 0, RAX, RAX);
+    size_t nonzero = x_jcc8(&t->b, XCC_NE);
+    x_mov_ld(&t->b, 8, RCX, VR(rn));
+    x_alu_rr(&t->b, XADD, 1, RCX, RCX);
+    size_t zero = x_jcc8(&t->b, XCC_E);
+    x_shift_ri(&t->b, XSHR, 1, RCX, 53);
+    size_t slow = x_jcc32(&t->b, XCC_E);
+    size_t store = x_label(&t->b, false);
+    x_patch8(&t->b, nonzero, store);
+    x_patch8(&t->b, zero, store);
+    if (live) {
+        x_sse_rr(&t->b, 0x66, 0xEF, 0, 1, 1);
+        x_sse_rr(&t->b, 0xF2, 0x2A, 0, 1, RAX);                  /* cvtsi2sd xmm1, eax: exact */
+        x_sse_rr(&t->b, 0x66, 0x7E, 1, 1, RCX);
+        x_alu_rm(&t->b, XCMP, 1, RCX, VR(rn));
+        x_setcc(&t->b, XCC_E, RCX);
+        x_movzx8_rr(&t->b, RCX, RCX);
+        x_shift_ri(&t->b, XSHL, 0, RCX, 14);                     /* HAO_FL_ZF */
+        x_alu_ri(&t->b, XOR_, 0, RCX, (int32_t)(HAO_FL_BASE | HAO_FL_CF));
+        x_mov_st(&t->b, 8, FLAGS, RCX);
+    }
+    stx(t, rd, RAX, false);
+    size_t done = x_jmp32(&t->b);
+
+    x_patch32(&t->b, big, xb_len(&t->b));
+    x_mov_ld(&t->b, 8, RDX, VR(rn));
+    x_mov_rr(&t->b, 1, RCX, RDX);
+    x_shift_ri(&t->b, XSHR, 1, RCX, 52);
+    x_alu_ri(&t->b, XAND, 0, RCX, 0x7ff);
+    x_mov_ri(&t->b, RAX, 0);
+    x_alu_ri(&t->b, XSUB, 0, RCX, 1075);                         /* the number is its 53 bits times 2^ecx, ecx >= -21 */
+    x_alu_ri(&t->b, XCMP, 0, RCX, 32);
+    x_back(&t->b, store);
+    x_patch32(&t->b, x_jcc32(&t->b, XCC_GE), store);             /* no bit below 2^32; infinity, NaN */
+    x_mov_ri(&t->b, RAX, 0x000fffffffffffffull);
+    x_alu_rr(&t->b, XAND, 1, RAX, RDX);
+    x_mov_ri(&t->b, RSI, 0x0010000000000000ull);
+    x_alu_rr(&t->b, XOR_, 1, RAX, RSI);
+    x_test_rr(&t->b, 0, RCX, RCX);
+    size_t right = x_jcc8(&t->b, XCC_S);
+    x_shift_cl(&t->b, XSHL, 1, RAX);
+    size_t shifted = x_jmp8(&t->b);
+    x_patch8(&t->b, right, xb_len(&t->b));
+    x_unary(&t->b, XNEG, 0, RCX);
+    x_shift_cl(&t->b, XSHR, 1, RAX);
+    x_patch8(&t->b, shifted, xb_len(&t->b));
+    x_mov_rr(&t->b, 0, RAX, RAX);
+    x_test_rr(&t->b, 1, RDX, RDX);
+    x_back(&t->b, store);
+    x_patch32(&t->b, x_jcc32(&t->b, XCC_NS), store);
+    x_unary(&t->b, XNEG, 0, RAX);
+    x_back(&t->b, store);
+    x_patch32(&t->b, x_jmp32(&t->b), store);
+
+    x_patch32(&t->b, slow, xb_len(&t->b));
+    helper(t, insn, pc, true);
+    if (!t->dry && !t->ahead) st_helper--;                                    /* counted as native */
+    x_patch32(&t->b, done, xb_len(&t->b));
+    t->in_eflags = false;
+    t->dirty = false;
+}
+
 static bool t_fp(tctx *t, uint32_t i, uint64_t pc)
 {
+    if ((i & 0xFFFFFC00) == 0x1E7E0000) { t_fjcvtzs(t, BITS(i, 4, 0), BITS(i, 9, 5), i, pc); return true; }
     if (t_tail_conversion(t, i, pc)) return true;
     unsigned type = BITS(i, 23, 22), rd = BITS(i, 4, 0), rn = BITS(i, 9, 5), rm = BITS(i, 20, 16);
     if (BIT(i, 31) && (i & 0x5F20FC00) != 0x1E200000) return false;
@@ -2838,7 +3659,7 @@ static bool t_fp(tctx *t, uint32_t i, uint64_t pc)
         size_t done = x_jmp32(&t->b);
         for (unsigned k = 0; k < nd; k++) x_patch32(&t->b, decline[k], xb_len(&t->b));
         helper(t, i, pc, true);
-        if (!t->dry) st_helper--;
+        if (!t->dry && !t->ahead) st_helper--;
         x_patch32(&t->b, done, xb_len(&t->b));
         return true;
     }
@@ -2883,7 +3704,7 @@ static bool t_fp(tctx *t, uint32_t i, uint64_t pc)
             size_t done = x_jmp32(&t->b);
             x_patch32(&t->b, big, xb_len(&t->b));
             helper(t, i, pc, true);
-            if (!t->dry) st_helper--;                             /* counted as native */
+            if (!t->dry && !t->ahead) st_helper--;                             /* counted as native */
             x_patch32(&t->b, done, xb_len(&t->b));
         }
         return true;
@@ -2966,9 +3787,11 @@ static void vconst(tctx *t, int xmm, uint64_t v, bool both)
 {
     if (!v) { vzero(t, xmm); return; }
     if (v == ~0ull && both) { vones(t, xmm); return; }
+    if (xren_const(&t->b, xmm, v, both)) return;
     x_mov_ri(&t->b, RAX, v);
     x_sse_rr(&t->b, 0x66, 0x6E, 1, xmm, RAX);                    /* movq xmm, rax */
     if (both) P(0x6C, xmm, xmm);                                 /* punpcklqdq */
+    xren_is_const(&t->b, xmm, v, both);
 }
 static xmem velem(unsigned r, int es, int idx) { return xm(RBX, CPU_OFF_V(r) + idx * es); }
 
@@ -2978,6 +3801,132 @@ static const uint8_t pcmpeq[3] = {0x74, 0x75, 0x76}, pcmpgt[3] = {0x64, 0x65, 0x
 /* The x86-64-v2 forms (SSSE3, SSE4.1, SSE4.2), which hao requires of the
  * CPU (src/main.c refuses to start without them); never VEX. */
 #define P38(op, dst, src) x_sse38_rr(&t->b, op, dst, src)
+/* LOCAL: the SHA-1 and SHA-256 instructions (no Intel Mac has SHA-NI). The hash forms do their four rounds in
+ * general registers, the schedule forms in SSE; nothing here reads a guest register, and the register cache's slots
+ * are only copies, so they serve as work registers. Pseudocode as in a64_simd.c. */
+static void sha256_rounds(tctx *t, unsigned x, unsigned y, unsigned w, unsigned rd, bool part1)
+{
+    int r[8] = {RSI, RDI, R8, R9, R10, R11, R13, R14};
+    fl_clobber(t);
+    rc_reset(t);
+    for (int k = 0; k < 8; k++) x_mov_ld(&t->b, 4, r[k], velem(k < 4 ? x : y, 4, k & 3));
+    for (int e = 0; e < 4; e++) {
+        int A = r[0], B = r[1], C = r[2], D = r[3], E = r[4], F = r[5], G = r[6], H = r[7];
+        x_mov_rr(&t->b, 0, RAX, E);                                              /* ror 6 ^ ror 11 ^ ror 25 */
+        x_shift_ri(&t->b, XROR, 0, RAX, 14); x_alu_rr(&t->b, XXOR, 0, RAX, E);
+        x_shift_ri(&t->b, XROR, 0, RAX, 5); x_alu_rr(&t->b, XXOR, 0, RAX, E);
+        x_shift_ri(&t->b, XROR, 0, RAX, 6);
+        x_mov_rr(&t->b, 0, RCX, F); x_alu_rr(&t->b, XXOR, 0, RCX, G);           /* choose */
+        x_alu_rr(&t->b, XAND, 0, RCX, E); x_alu_rr(&t->b, XXOR, 0, RCX, G);
+        x_alu_rm(&t->b, XADD, 0, H, velem(w, 4, e));
+        x_alu_rr(&t->b, XADD, 0, H, RCX); x_alu_rr(&t->b, XADD, 0, H, RAX);
+        x_alu_rr(&t->b, XADD, 0, D, H);
+        x_mov_rr(&t->b, 0, RAX, A);                                              /* ror 2 ^ ror 13 ^ ror 22 */
+        x_shift_ri(&t->b, XROR, 0, RAX, 9); x_alu_rr(&t->b, XXOR, 0, RAX, A);
+        x_shift_ri(&t->b, XROR, 0, RAX, 11); x_alu_rr(&t->b, XXOR, 0, RAX, A);
+        x_shift_ri(&t->b, XROR, 0, RAX, 2); x_alu_rr(&t->b, XADD, 0, H, RAX);
+        x_mov_rr(&t->b, 0, RCX, A); x_alu_rr(&t->b, XOR_, 0, RCX, C);           /* majority */
+        x_alu_rr(&t->b, XAND, 0, RCX, B);
+        x_mov_rr(&t->b, 0, RDX, A); x_alu_rr(&t->b, XAND, 0, RDX, C);
+        x_alu_rr(&t->b, XOR_, 0, RCX, RDX); x_alu_rr(&t->b, XADD, 0, H, RCX);
+        for (int k = 7; k; k--) r[k] = r[k - 1];
+        r[0] = H;
+    }
+    /* one 16-byte store: the next reader loads all of it */
+    int *o = part1 ? r : r + 4;
+    for (int k = 0; k < 4; k++) x_sse_rr(&t->b, 0x66, 0x6E, 0, k, o[k]);
+    P(0x62, 0, 1); P(0x62, 2, 3); P(0x6C, 0, 2);
+    vst(t, rd, 0, 1);
+}
+static void sha1_rounds(tctx *t, int op, unsigned rd, unsigned rn, unsigned rm)
+{
+    int r[5] = {RSI, RDI, R8, R9, R10};
+    fl_clobber(t);
+    rc_reset(t);
+    for (int k = 0; k < 4; k++) x_mov_ld(&t->b, 4, r[k], velem(rd, 4, k));
+    x_mov_ld(&t->b, 4, r[4], velem(rn, 4, 0));
+    for (int e = 0; e < 4; e++) {
+        int A = r[0], B = r[1], C = r[2], D = r[3], E = r[4];
+        x_mov_rr(&t->b, 0, RCX, B);
+        if (op == 0) { x_mov_rr(&t->b, 0, RCX, C); x_alu_rr(&t->b, XXOR, 0, RCX, D); x_alu_rr(&t->b, XAND, 0, RCX, B); x_alu_rr(&t->b, XXOR, 0, RCX, D); }
+        else if (op == 1) { x_alu_rr(&t->b, XXOR, 0, RCX, C); x_alu_rr(&t->b, XXOR, 0, RCX, D); }
+        else {
+            x_alu_rr(&t->b, XOR_, 0, RCX, D); x_alu_rr(&t->b, XAND, 0, RCX, C);
+            x_mov_rr(&t->b, 0, RDX, B); x_alu_rr(&t->b, XAND, 0, RDX, D); x_alu_rr(&t->b, XOR_, 0, RCX, RDX);
+        }
+        x_mov_rr(&t->b, 0, RAX, A); x_shift_ri(&t->b, XROL, 0, RAX, 5);
+        x_alu_rm(&t->b, XADD, 0, E, velem(rm, 4, e));
+        x_alu_rr(&t->b, XADD, 0, E, RCX); x_alu_rr(&t->b, XADD, 0, E, RAX);
+        x_shift_ri(&t->b, XROL, 0, B, 30);
+        for (int k = 4; k; k--) r[k] = r[k - 1];
+        r[0] = E;
+    }
+    for (int k = 0; k < 4; k++) x_sse_rr(&t->b, 0x66, 0x6E, 0, k, r[k]);
+    P(0x62, 0, 1); P(0x62, 2, 3); P(0x6C, 0, 2);
+    vst(t, rd, 0, 1);
+}
+/* xmm `to` ^= xmm s with its dwords shifted: right (n > 0) or left (n < 0); xmm `tmp` is destroyed */
+static void sha_xor_shift(tctx *t, int to, int s, int n, int tmp)
+{
+    P(0x6F, tmp, s);
+    x_sse_shift_ri(&t->b, 0x72, n > 0 ? 2 : 6, tmp, (uint8_t)(n > 0 ? n : -n));
+    P(0xEF, to, tmp);
+}
+static bool t_sha(tctx *t, uint32_t i)
+{
+    unsigned rm = BITS(i, 20, 16), rn = BITS(i, 9, 5), rd = BITS(i, 4, 0), op = BITS(i, 14, 12);
+    if ((i & 0xFFE08C00) == 0x5E000000) {
+        switch (op) {
+        case 0: case 1: case 2: sha1_rounds(t, (int)op, rd, rn, rm); return true;
+        case 3:                                                  /* SHA1SU0 */
+            vld(t, 0, rd); vld(t, 1, rn); vld(t, 2, rm); P(0xEF, 2, 0);
+            x_sse3a_rri(&t->b, 0x0F, 1, 0, 8);                   /* palignr: Vn<63:0> : Vd<127:64> */
+            P(0xEF, 1, 2); vst(t, rd, 1, 1); return true;
+        case 4: sha256_rounds(t, rd, rn, rm, rd, true); return true;
+        case 5: sha256_rounds(t, rn, rd, rm, rd, false); return true;
+        case 6:                                                  /* SHA256SU1 */
+            vld(t, 0, rd); vld(t, 1, rn); vld(t, 2, rm);
+            P(0x6F, 3, 2); x_sse3a_rri(&t->b, 0x0F, 3, 1, 4); P(0xFE, 0, 3);
+            x_sse_shift_ri(&t->b, 0x73, 3, 2, 8);                /* psrldq: Vm.s[2], Vm.s[3], 0, 0 */
+            for (int half = 0; half < 2; half++) {
+                vzero(t, 4);
+                sha_xor_shift(t, 4, 2, 10, 5);
+                sha_xor_shift(t, 4, 2, 17, 5); sha_xor_shift(t, 4, 2, -15, 5);
+                sha_xor_shift(t, 4, 2, 19, 5); sha_xor_shift(t, 4, 2, -13, 5);
+                P(0xFE, 0, 4);
+                if (!half) { P(0x6F, 2, 0); x_sse_shift_ri(&t->b, 0x73, 7, 2, 8); }   /* pslldq: 0, 0, r0, r1 */
+            }
+            vst(t, rd, 0, 1); return true;
+        default: return false;
+        }
+    }
+    if ((i & 0xFFFF8C00) != 0x5E280800) return false;
+    vld(t, 1, rn);
+    switch (op) {
+    case 0:                                                      /* SHA1H: rol 30 of the lowest word */
+        x_sse_rr(&t->b, 0x66, 0x7E, 0, 1, RAX); x_sse_rr(&t->b, 0x66, 0x6E, 0, 1, RAX);
+        vzero(t, 0); sha_xor_shift(t, 0, 1, -30, 2); sha_xor_shift(t, 0, 1, 2, 2);
+        break;
+    case 1:                                                      /* SHA1SU1 */
+        vld(t, 3, rd); x_sse_shift_ri(&t->b, 0x73, 3, 1, 4); P(0xEF, 3, 1);
+        vzero(t, 0); sha_xor_shift(t, 0, 3, -1, 2); sha_xor_shift(t, 0, 3, 31, 2);
+        x_sse_shift_ri(&t->b, 0x73, 7, 3, 12);                   /* the top word again takes the lowest one, rol 2 */
+        sha_xor_shift(t, 0, 3, -2, 2); sha_xor_shift(t, 0, 3, 30, 2);
+        break;
+    case 2:                                                      /* SHA256SU0 */
+        vld(t, 3, rd); P(0x6F, 4, 1); x_sse3a_rri(&t->b, 0x0F, 4, 3, 4);
+        vzero(t, 0);
+        sha_xor_shift(t, 0, 4, 3, 2);
+        sha_xor_shift(t, 0, 4, 7, 2); sha_xor_shift(t, 0, 4, -25, 2);
+        sha_xor_shift(t, 0, 4, 18, 2); sha_xor_shift(t, 0, 4, -14, 2);
+        P(0xFE, 0, 3);
+        break;
+    default: return false;
+    }
+    vst(t, rd, 0, 1);
+    return true;
+}
+
 /* ARM's AddRoundKey precedes SubBytes/ShiftRows. x86's last-round
  * instructions put it afterwards, so XOR first and pass a zero round key.
  * AESMC cancels InvSubBytes/InvShiftRows with AESENC's forward transforms,
@@ -3212,6 +4161,10 @@ static void t_simd_register_shift(tctx *t, unsigned rd, unsigned rn, unsigned rm
     vst(t, rd, 8, (int)Q);
 }
 
+static bool t_simd_halving(tctx *t, unsigned op, unsigned rd, unsigned rn, unsigned rm, unsigned size, unsigned Q, unsigned U);   /* jit_simd.inc */
+static bool t_simd_register_shifts(tctx *t, unsigned op, unsigned rd, unsigned rn, int rm, unsigned size, unsigned Q, unsigned U, bool su);
+static bool t_simd_usqadd(tctx *t, unsigned rd, unsigned rn, unsigned size, unsigned Q);
+static void t_vfp_minmax64(tctx *t, bool max, uint32_t i, uint64_t pc);
 static bool t_simd_three_same(tctx *t, uint32_t i)
 {
     unsigned Q = BIT(i, 30), U = BIT(i, 29), size = BITS(i, 23, 22), op = BITS(i, 15, 11);
@@ -3233,6 +4186,8 @@ static bool t_simd_three_same(tctx *t, uint32_t i)
     }
     if (size == 3 && !Q) return false;
     if (op == 1 || op == 5) { t_simd_satadd(t, i, false); return true; }
+    if ((op == 0 || op == 2 || op == 4) && size < 3) return t_simd_halving(t, op, rd, rn, rm, size, Q, U);
+    if (op >= 8 && op <= 11 && t_simd_register_shifts(t, op & 3, rd, rn, (int)rm, size, Q, U, false)) return true;
     if (op == 8 && size >= 2) {
         t_simd_register_shift(t, rd, rn, rm, size, Q, U);
         return true;
@@ -3262,6 +4217,33 @@ static bool t_simd_three_same(tctx *t, uint32_t i)
             } else P(0x67, 0, 0);
         }
         vst(t, rd, 0, Q); return true;
+    }
+    if (op == 0x14 || op == 0x15) {                              /* SMAXP/UMAXP, SMINP/UMINP: "is any byte set" in text searches */
+        static const uint8_t o[2][2][3] = {{{0x3C, 0xEE, 0x3D}, {0xDE, 0x3E, 0x3F}}, {{0x38, 0xEA, 0x39}, {0xDA, 0x3A, 0x3B}}};   /* as SMAX below */
+        if (size == 3) return false;                             /* reserved */
+        uint8_t x = o[op & 1][U][size];
+        bool two = size == (U ? 0u : 1u), same = rn == rm;
+        vld(t, 0, rn);
+        if (!same || !Q) vld(t, 1, rm);
+        if (!Q) P(0x6C, 0, 1);                                   /* both sources in one register */
+        if (size == 2) {
+            P(0x6F, 2, 0);
+            if (Q && !same) { x_sse_rri(&t->b, 0, 0xC6, 0, 1, 0x88); x_sse_rri(&t->b, 0, 0xC6, 2, 1, 0xDD); }
+            else { x_sse_rri(&t->b, 0x66, 0x70, 0, 0, 0x88); x_sse_rri(&t->b, 0x66, 0x70, 2, 2, 0xDD); }
+            if (two) P(x, 0, 2); else P38(x, 0, 2);
+        } else {
+            /* the upper element of each pair over the lower one; the lower half of the pair is the answer */
+            vconst(t, 4, size ? 0x0000ffff0000ffffull : 0x00ff00ff00ff00ffull, true);
+            for (int r = 0; r <= (Q && !same); r++) {
+                P(0x6F, 2, (unsigned)r); x_sse_shift_ri(&t->b, size ? 0x72 : 0x71, 2, 2, size ? 16 : 8);
+                if (two) P(x, (unsigned)r, 2); else P38(x, (unsigned)r, 2);
+                P(0xDB, (unsigned)r, 4);
+            }
+            unsigned hi = Q && !same ? 1 : 0;
+            if (size) P38(0x2B, 0, hi); else P(0x67, 0, hi);
+        }
+        vst(t, rd, 0, Q);
+        return true;
     }
     switch (op) {
     case 0x0e: case 0x0f:
@@ -3394,6 +4376,7 @@ static bool t_simd_two_misc(tctx *t, uint32_t i, uint64_t pc)
         vst(t, rd, 0, (int)Q);
         return true;
     }
+    if (op == 3 && U) return t_simd_usqadd(t, rd, rn, size, Q);
     if (op == 0x0F && (size & 2)) return t_vfp_absneg(t, i);    /* FABS / FNEG */
     if (op == 0x12 && !U) {                                      /* XTN, XTN2 (SQXTUN: helper) */
         if (size == 3) return false;                             /* unallocated */
@@ -3697,7 +4680,9 @@ static bool t_simd_shift(tctx *t, uint32_t i, bool scalar)
             }
         } else
             x_sse_shift_ri(&t->b, grp, 6, 0, (uint8_t)lsh);
-    } else
+    } else if ((op == 0x0E || (op == 0x0C && U)) && !scalar && es <= 4)   /* LOCAL: SQSHL UQSHL SQSHLU */
+        return t_simd_register_shifts(t, 1, rd, rn, -1 - lsh, (unsigned)es >> 1, Q, U, op == 0x0C);
+    else
         return false;
     vst(t, rd, 0, scalar ? 0 : (int)Q);
     return true;
@@ -3750,7 +4735,7 @@ static void helper_keep_flags(tctx *t, uint32_t insn, uint64_t pc)
 {
     bool keep = t->in_eflags && t->live_out[t->idx], dirty = t->dirty;
     helper(t, insn, pc, true);
-    if (!t->dry) st_helper--;                                    /* counted as native */
+    if (!t->dry && !t->ahead) st_helper--;                                    /* counted as native */
     if (keep) { x_mov_ld(&t->b, 2, RAX, FLAGS); fl_from_eax(t); }
     t->in_eflags = keep;
     t->dirty = keep && dirty;
@@ -3838,7 +4823,7 @@ static bool t_vfp_estimate(tctx *t, uint32_t i, uint64_t pc, bool scalar)
     vst(t, rd, 8, scalar ? 0 : (int)Q);
     size_t done = x_jmp32(&t->b);
     for (unsigned k = 0; k < nd; k++) x_patch32(&t->b, decline[k], xb_len(&t->b));
-    helper(t, i, pc, true); if (!t->dry) st_helper--;
+    helper(t, i, pc, true); if (!t->dry && !t->ahead) st_helper--;
     x_patch32(&t->b, done, xb_len(&t->b));
     return true;
 }
@@ -3865,7 +4850,7 @@ static void t_fccmp(tctx *t, uint32_t i, uint64_t pc)
     x_lea(&t->b, 0, RAX, xmi(RDX, RAX, 4, 0)); x_lea(&t->b, 0, RAX, xmi(RAX, RCX, 2, 0));
     x_mov_ld(&t->b, 8, RAX, xmi(RBX, RAX, 8, CPU_OFF_FCMP)); x_mov_st(&t->b, 8, FLAGS, RAX);
     size_t done = x_jmp32(&t->b);
-    x_patch32(&t->b, special, xb_len(&t->b)); helper(t, i, pc, true); if (!t->dry) st_helper--;
+    x_patch32(&t->b, special, xb_len(&t->b)); helper(t, i, pc, true); if (!t->dry && !t->ahead) st_helper--;
     size_t helper_done = skip ? x_jmp32(&t->b) : 0;
     if (skip) {
         x_patch32(&t->b, skip, xb_len(&t->b));
@@ -3907,7 +4892,7 @@ static void t_vfp32(tctx *t, int op, unsigned rd, unsigned rn, unsigned rm, int 
         P(0xDB, 4, 2); P(0x76, 4, 5); P(0xEB, 4, 3);
         x_sse_rr(&t->b, 0x66, 0xD7, 0, RCX, 4);
         size_t exact = jrcxnz32(t); /* packed arithmetic result admission */
-        size_t store = xb_len(&t->b);
+        size_t store = x_label(&t->b, true);
         vst(t, rd, 2, Q);
         done = x_jmp32(&t->b);
         /* a zero result is kept when it is exact: a zero operand of a
@@ -3928,6 +4913,7 @@ static void t_vfp32(tctx *t, int op, unsigned rd, unsigned rn, unsigned rm, int 
         P(0xDF, 3, 4);                                           /* declined lanes that are not */
         x_sse_rr(&t->b, 0x66, 0xD7, 0, RCX, 3);
         size_t restore = jrcxnz32(t);
+        x_back(&t->b, store);
         x_patch32(&t->b, x_jmp32(&t->b), store);
         x_patch32(&t->b, restore, xb_len(&t->b));
         x_ldmxcsr(&t->b, MXCSR_SLOT);
@@ -3994,7 +4980,7 @@ static void t_vfp_wide(tctx *t, int op, bool dbl, unsigned rd, unsigned rn, unsi
     P(0xDB, 4, 2); vcmpeq(t, size, 4, zero); P(0xEB, 4, 3);
     x_sse_rr(&t->b, 0x66, 0xD7, 0, RCX, 4);
     size_t exact = jrcxnz32(t);                                  /* wide result admission */
-    size_t store = xb_len(&t->b);
+    size_t store = x_label(&t->b, true);
     /* FABD clears the sign only after rounding and result admission. */
     if (absolute) P(0xDB, 2, mag); /* FABD absolute result */
     vst(t, rd, 2, Q);
@@ -4017,6 +5003,7 @@ static void t_vfp_wide(tctx *t, int op, bool dbl, unsigned rd, unsigned rn, unsi
     P(0xDF, 3, 4);
     x_sse_rr(&t->b, 0x66, 0xD7, 0, RCX, 3);
     size_t restore = jrcxnz32(t);
+    x_back(&t->b, store);
     x_patch32(&t->b, x_jmp32(&t->b), store);
     x_patch32(&t->b, restore, xb_len(&t->b)); x_ldmxcsr(&t->b, MXCSR_SLOT);
     x_patch32(&t->b, decline, xb_len(&t->b)); helper_keep_flags(t, insn, pc);
@@ -4058,6 +5045,119 @@ static void vfp_fma_odd(tctx *t, int a, int b, int c, int s, int e)
     vfp_odd_step(t, a, b, c, s, e);
 }
 
+/* LOCAL: the fused forms on a processor with FMA3, which rounds and raises
+ * exactly as ARM does as long as the result is neither a NaN nor tiny (ARM
+ * looks for tininess before rounding, x86 after) and, under FZ, no operand
+ * is subnormal (ARM raises IDC for one). So: compute, then look at the
+ * result. An infinity or NaN, and a result with exponent 0 or 1 that is not
+ * an exact zero, goes to the helper with MXCSR as it was. An exact zero is
+ * told from one that underflowed by computing again with UE clear. */
+static void t_fma3(tctx *t, bool dbl, bool scalar, bool sub, bool negc, unsigned rd, unsigned rn, unsigned rm,
+                   unsigned ra, int idx, bool step, int Q, uint32_t insn, uint64_t pc)
+{
+    const int size = dbl ? 3 : 2, expmax = dbl ? 2047 : 255;
+    const uint8_t op = (uint8_t)(0xB8 | (sub ? 4 : 0) | (negc ? 2 : 0) | (scalar ? 1 : 0));
+    const xmem saved = MXCSR_SLOT, work = xm(RSP, 4);
+    size_t out[8], restore[8]; unsigned nout = 0, nrestore = 0;
+    fl_clobber(t);
+    x_mov_ld(&t->b, 4, RAX, xm(RBX, offsetof(hao_cpu, fpcr)));    /* the helper's FPCR contract */
+    x_test_ri(&t->b, 0, RAX, (int32_t)~0x03c00000u);
+    out[nout++] = x_jcc32(&t->b, XCC_NE);
+    if (scalar) {
+        fp_load(t, 0, rn, dbl);
+        if (dbl) x_movq_ld(&t->b, 1, velem(rm, 8, idx < 0 ? 0 : idx));
+        else x_movd_ld(&t->b, 1, velem(rm, 4, idx < 0 ? 0 : idx));
+        if (step) vconst(t, 8, dbl ? 0x4000000000000000ull : 0x40000000ull, false);
+        else fp_load(t, 8, ra, dbl);
+    } else {
+        vld(t, 0, rn);
+        if (idx < 0) vld(t, 1, rm);
+        else if (dbl) { x_movq_ld(&t->b, 1, velem(rm, 8, idx)); P(0x6C, 1, 1); }
+        else { x_movd_ld(&t->b, 1, velem(rm, 4, idx)); x_sse_rri(&t->b, 0x66, 0x70, 1, 1, 0); }
+        if (step) vconst(t, 8, dbl ? 0x4000000000000000ull : 0x4000000040000000ull, true);
+        else vld(t, 8, ra);
+        if (!Q) { P(0x6C, 0, 0); P(0x6C, 1, 1); P(0x6C, 8, 8); }   /* the active pair twice: no flags of its own */
+    }
+    x_stmxcsr(&t->b, saved);
+    P(0x6F, 2, 8);
+    x_fma231(&t->b, op, dbl, 2, 0, 1);
+    size_t odd;
+    if (scalar) {
+        x_sse_rr(&t->b, 0x66, 0x7E, dbl, 2, RAX);
+        x_alu_rr(&t->b, XADD, dbl, RAX, RAX);
+        x_shift_ri(&t->b, XSHR, dbl, RAX, dbl ? 53 : 24);
+        x_alu_ri(&t->b, XSUB, 0, RAX, 2);
+        x_alu_ri(&t->b, XCMP, 0, RAX, expmax - 2);
+        odd = x_jcc32(&t->b, XCC_AE);
+    } else {
+        P(0x6F, 3, 2);
+        if (dbl) { x_sse_shift_ri(&t->b, 0x73, 6, 3, 1); x_sse_shift_ri(&t->b, 0x73, 2, 3, 53); }
+        else { x_sse_shift_ri(&t->b, 0x72, 6, 3, 1); x_sse_shift_ri(&t->b, 0x72, 2, 3, 24); }
+        vconst(t, 4, dbl ? 2 : 0x0000000200000002ull, true); P(psub[size], 3, 4);
+        vconst(t, 4, dbl ? 2044 : 0x000000fc000000fcull, true);
+        P(0x6F, 5, 3); P38(0x3B, 5, 4);                          /* pminud */
+        if (dbl) P38(0x29, 3, 5); else P(0x76, 3, 5);            /* lanes with exponent 2 .. max - 1 */
+        x_sse_rr(&t->b, 0x66, 0xD7, 0, RCX, 3);
+        x_alu_ri(&t->b, XCMP, 0, RCX, 0xFFFF);
+        odd = x_jcc32(&t->b, XCC_NE);
+    }
+    size_t checked = x_label(&t->b, true);
+    x_test_mi8(&t->b, saved, 0x40);                              /* DAZ */
+    size_t daz = x_jcc32(&t->b, XCC_NE), store = x_label(&t->b, true);
+    if (scalar) fp_store(t, rd, 2); else vst(t, rd, 2, Q);
+    size_t done = x_jmp32(&t->b);
+
+    x_patch32(&t->b, odd, xb_len(&t->b));                        /* only zeros are taken from here */
+    if (scalar) {
+        x_sse_rr(&t->b, 0x66, 0x7E, dbl, 2, RAX);
+        x_alu_rr(&t->b, XADD, dbl, RAX, RAX);
+        restore[nrestore++] = x_jcc32(&t->b, XCC_NE);
+    } else {
+        P(0x6F, 4, 2); x_sse_shift_ri(&t->b, dbl ? 0x73 : 0x72, 6, 4, 1);
+        vzero(t, 5);
+        if (dbl) P38(0x29, 4, 5); else P(0x76, 4, 5);
+        P(0xEB, 3, 4);
+        x_sse_rr(&t->b, 0x66, 0xD7, 0, RCX, 3);
+        x_alu_ri(&t->b, XCMP, 0, RCX, 0xFFFF);
+        restore[nrestore++] = x_jcc32(&t->b, XCC_NE);
+    }
+    x_mov_ld(&t->b, 4, RAX, saved);
+    x_alu_ri(&t->b, XAND, 0, RAX, ~0x10);
+    x_mov_st(&t->b, 4, work, RAX);
+    x_ldmxcsr(&t->b, work);
+    P(0x6F, 2, 8);
+    x_fma231(&t->b, op, dbl, 2, 0, 1);
+    x_stmxcsr(&t->b, work);
+    x_test_mi8(&t->b, work, 0x10);
+    restore[nrestore++] = x_jcc32(&t->b, XCC_NE);
+    x_mov_ld(&t->b, 4, RAX, saved);                              /* an earlier UE stays */
+    x_alu_ri(&t->b, XAND, 0, RAX, 0x10);
+    x_mov_ld(&t->b, 4, RCX, work);
+    x_alu_rr(&t->b, XOR_, 0, RAX, RCX);
+    x_mov_st(&t->b, 4, work, RAX);
+    x_ldmxcsr(&t->b, work);
+    x_back(&t->b, checked);
+    x_patch32(&t->b, x_jmp32(&t->b), checked);
+
+    x_patch32(&t->b, daz, xb_len(&t->b));                        /* FZ: no subnormal operand */
+    P(0x6F, 9, 2);
+    if (dbl) vfp_constants64(t); else vfp_constants(t);
+    vzero(t, 4);
+    for (int k = 0; k < 3; k++) if (dbl) vfp_special64(t, k == 2 ? 8 : k); else vfp_special(t, k == 2 ? 8 : k);
+    P(0x6F, 2, 9);
+    x_sse_rr(&t->b, 0x66, 0xD7, 0, RCX, 4);
+    x_test_rr(&t->b, 0, RCX, RCX);
+    x_back(&t->b, store);
+    x_patch32(&t->b, x_jcc32(&t->b, XCC_E), store);
+
+    for (unsigned k = 0; k < nrestore; k++) x_patch32(&t->b, restore[k], xb_len(&t->b));
+    x_ldmxcsr(&t->b, saved);
+    for (unsigned k = 0; k < nout; k++) x_patch32(&t->b, out[k], xb_len(&t->b));
+    helper(t, insn, pc, true);
+    if (!t->dry && !t->ahead) st_helper--;                                    /* counted as native */
+    x_patch32(&t->b, done, xb_len(&t->b));
+}
+
 /* fp_vec32_muladd's admission, arithmetic and rollback, with no EFLAGS
  * writes or absolute addresses. xmm5-7 retain vfp_constants; xmm10-12
  * hold the upper input pair while xmm0/1/8 compute the lower one. */
@@ -4067,6 +5167,10 @@ static void t_vfp_fma(tctx *t, bool sub, unsigned rd, unsigned rn, unsigned rm, 
     bool three = (insn & 0x5F000000) == 0x1F000000;
     bool step = !three && (insn & 0x8F20FC00) == 0x0E20FC00;
     bool rsqrt = step && BIT(insn, 23);
+    if ((t->cpu & HAO_CPU_FMA) && !rsqrt) {
+        t_fma3(t, false, scalar, sub, three && BIT(insn, 21), rd, rn, rm, three ? BITS(insn, 14, 10) : rd, idx, step, Q, insn, pc);
+        return;
+    }
     if (scalar) {
         x_movd_ld(&t->b, 0, VR(rn)); x_movd_ld(&t->b, 1, velem(rm, 4, idx < 0 ? 0 : idx));
         x_movd_ld(&t->b, 8, VR(three ? BITS(insn, 14, 10) : rd));
@@ -4188,6 +5292,10 @@ static void vfp_split(tctx *t, int a, int hi, int lo, int g)
 static void t_vfp_fma64(tctx *t, bool sub, unsigned rd, unsigned rn, unsigned rm, int idx, uint32_t insn, uint64_t pc)
 {
     bool scalar = BIT(insn, 28), three = (insn & 0x5F000000) == 0x1F000000;
+    if (t->cpu & HAO_CPU_FMA) {
+        t_fma3(t, true, scalar, sub, three && BIT(insn, 21), rd, rn, rm, three ? BITS(insn, 14, 10) : rd, idx, false, 1, insn, pc);
+        return;
+    }
     if (scalar) {
         x_movq_ld(&t->b, 0, VR(rn)); x_movq_ld(&t->b, 1, velem(rm, 8, idx < 0 ? 0 : idx));
         x_movq_ld(&t->b, 2, VR(three ? BITS(insn, 14, 10) : rd));
@@ -4389,6 +5497,8 @@ static void vfp_half_round(tctx *t)
 }
 
 #include "jit-conversions.inc"
+#include "jit_fp.inc"
+#include "jit_simd.inc"
 
 /* Round two exact or round-to-odd binary64 results to H and append them to xmm11.
  * Shared by fused and ordinary half arithmetic. */
@@ -4452,7 +5562,7 @@ static void t_vfp_fma16(tctx *t, bool sub, unsigned rd, unsigned rn, unsigned rm
     if (idx >= 0) vfp_half_widen_finite(t, 9, 9); /* one exact indexed multiplier */
     vzero(t, 11); vzero(t, 12);
     x_mov_ri(&t->b, R8, Q ? 4 : 2);
-    size_t loop = xb_len(&t->b);
+    size_t loop = x_label(&t->b, false);
     vfp_half_widen_finite(t, 0, 8);
     if (idx >= 0) P(0x6F, 1, 9); else vfp_half_widen_finite(t, 1, 9);
     vfp_half_widen_finite(t, 2, 10);
@@ -4490,7 +5600,7 @@ static void t_vfp_fma16(tctx *t, bool sub, unsigned rd, unsigned rn, unsigned rm
     vfp_half_pair_round(t, Q);
     for (int r = 8; r <= 10; r++) if (idx < 0 || r != 9) x_sse_shift_ri(&t->b, 0x73, 3, r, 4);
     x_lea(&t->b, 1, R8, xm(R8, -1)); x_mov_rr(&t->b, 1, RCX, R8);
-    size_t again = jrcxnz32(t); x_patch32(&t->b, again, loop);
+    x_back(&t->b, loop); size_t again = jrcxnz32(t); x_patch32(&t->b, again, loop);
     P(0x6F, 0, 12); P(0x6D, 0, 0); P(0xEB, 12, 0);          /* combine pair flags */
     x_movd_ld(&t->b, 0, MXCSR_SLOT); P(0xEB, 0, 12);
     x_movd_st(&t->b, xm(RSP, 4), 0); x_ldmxcsr(&t->b, xm(RSP, 4));
@@ -4561,7 +5671,7 @@ static void t_vfp_arith16(tctx *t, int op, unsigned rd, unsigned rn, unsigned rm
     x_stmxcsr(&t->b, MXCSR_SLOT);
     vzero(t, 11); vzero(t, 12);
     if (!scalar) x_mov_ri(&t->b, R8, Q ? 4 : 2);
-    size_t loop = xb_len(&t->b);
+    size_t loop = x_label(&t->b, false);
     vfp_half_widen(t, 0, 8); vfp_half_widen(t, 1, 9);
     static const uint8_t arithmetic[] = {0x59, 0x58, 0x5C};
     P(arithmetic[op], 0, 1); /* exact half arithmetic */
@@ -4573,7 +5683,7 @@ static void t_vfp_arith16(tctx *t, int op, unsigned rd, unsigned rn, unsigned rm
         vfp_half_pair_round(t, Q);
         for (int r = 8; r <= 9; r++) x_sse_shift_ri(&t->b, 0x73, 3, r, 4);
         x_lea(&t->b, 1, R8, xm(R8, -1)); x_mov_rr(&t->b, 1, RCX, R8);
-        size_t again = jrcxnz32(t); x_patch32(&t->b, again, loop);
+        x_back(&t->b, loop); size_t again = jrcxnz32(t); x_patch32(&t->b, again, loop);
     }
     P(0x6F, 0, 12); P(0x6D, 0, 0); P(0xEB, 12, 0);
     x_movd_ld(&t->b, 0, MXCSR_SLOT); P(0xEB, 0, 12);
@@ -4763,6 +5873,7 @@ static bool t_vfp_three_same(tctx *t, uint32_t i, uint64_t pc)
         case 0x22: wide_op = VFP_SUB; break;
         case 0x43: wide_op = VFP_MUL; break;
         case 0x47: wide_op = VFP_DIV; break;
+        case 0x00: case 0x06: case 0x20: case 0x26: t_vfp_minmax64(t, !(size >> 1), i, pc); return true;   /* FMAXNM FMAX FMINNM FMIN: no NaN is admitted */
         default: return false;
         }
         t_vfp_wide(t, wide_op, true, BITS(i, 4, 0), BITS(i, 9, 5), BITS(i, 20, 16), 1, i, pc);
@@ -4941,7 +6052,7 @@ static bool t_vfp_rint_vec(tctx *t, uint32_t i, uint64_t pc)
 
 /*
  * Advanced SIMD structure loads and stores: LD1-ST4 multiple structures,
- * LD1R, LD1/ST1 of one lane; no
+ * LD1R-LD4R, LD1-ST4 of one lane; no
  * offset, or post-indexed by the transfer size (Rm = 31) or by Xm. As in
  * the interpreter (a64_ldst_simd), registers are transferred one at a time
  * in order and the base is written back after the last access, so a fault
@@ -5017,14 +6128,16 @@ static bool t_ldst_simd(tctx *t, uint32_t i, uint64_t pc)
     } else {                                                     /* single structure */
         unsigned opc = BITS(i, 15, 13), S = BIT(i, 12);
         int es, idx;
-        if (BIT(i, 21) || (opc & 1)) return false;               /* LD2-LD4 / ST2-ST4 (and LDnR) */
-        if (opc == 6) {                                          /* LD1R */
+        const int regs = (int)((opc & 1) << 1 | BIT(i, 21)) + 1; /* LOCAL: LD2-LD4, ST2-ST4 of one lane and LDnR too: one register after another */
+        if (opc >= 6) {                                          /* LD1R ... LD4R */
             if (!L || S) return false;
             es = 1 << size;
             ldx(t, RDX, rn, 1, true);
-            x_mov_ld(&t->b, es, RAX, xm(RDX, 0));
-            vdup_rax(t, es, (int)Q);
-            x_movdqu_st(&t->b, VR(rt), 0);
+            for (int r = 0; r < regs; r++) {
+                x_mov_ld(&t->b, es, RAX, xm(RDX, r * es));
+                vdup_rax(t, es, (int)Q);
+                x_movdqu_st(&t->b, VR((rt + (unsigned)r) & 31), 0);
+            }
             x_mov_rr(&t->b, 1, RAX, RDX);
         } else {
             switch (opc >> 1) {
@@ -5038,10 +6151,13 @@ static bool t_ldst_simd(tctx *t, uint32_t i, uint64_t pc)
             default: return false;
             }
             ldx(t, RAX, rn, 1, true);
-            if (L) { x_mov_ld(&t->b, es, RCX, xm(RAX, 0)); x_mov_st(&t->b, es, velem(rt, es, idx), RCX); }
-            else { x_mov_ld(&t->b, es, RCX, velem(rt, es, idx)); x_mov_st(&t->b, es, xm(RAX, 0), RCX); }
+            for (int r = 0; r < regs; r++) {
+                const unsigned v = (rt + (unsigned)r) & 31;
+                if (L) { x_mov_ld(&t->b, es, RCX, xm(RAX, r * es)); x_mov_st(&t->b, es, velem(v, es, idx), RCX); }
+                else { x_mov_ld(&t->b, es, RCX, velem(v, es, idx)); x_mov_st(&t->b, es, xm(RAX, r * es), RCX); }
+            }
         }
-        total = es;
+        total = regs * es;
     }
     if (post) {
         if (rm == 31) x_lea(&t->b, 1, RAX, xm(RAX, total));
@@ -5221,7 +6337,7 @@ static bool t_simd(tctx *t, uint32_t i, uint64_t pc)
     if ((i & 0x9F3E0C00) == 0x0E300800) return t_vfp_reduce(t, i, pc) || t_simd_across(t, i);
     if ((i & 0x9FF80400) == 0x0F000400) return t_simd_modimm(t, i);
     if ((i & 0x9FE08400) == 0x0E000400) return t_simd_copy(t, i);
-    if ((i & 0x9F800400) == 0x0F000400) return t_simd_shift(t, i, false);
+    if ((i & 0x9F800400) == 0x0F000400) return t_simd_fixed(t, i, pc) || t_simd_shift(t, i, false);
     if ((i & 0xBFE08400) == 0x2E000000) return t_simd_ext(t, i);
     if ((i & 0xBFE08C00) == 0x0E000000) return t_simd_tbl(t, i);
     switch (i & 0xBFE0FC00) {
@@ -5240,7 +6356,7 @@ static bool t_simd(tctx *t, uint32_t i, uint64_t pc)
         return true;
     }
     if ((i & 0xBF208C00) == 0x0E000800) return t_simd_permute(t, i);
-    if ((i & 0x9F000400) == 0x0F000000) return t_simd_integer_indexed(t, i) || t_vfp_indexed(t, i, pc);
+    if ((i & 0x9F000400) == 0x0F000000) return t_simd_long_indexed(t, i) || t_simd_integer_indexed(t, i) || t_vfp_indexed(t, i, pc);
     return false;
 }
 
@@ -5377,7 +6493,7 @@ static bool import_stub_slot(const tctx *t, uint64_t target, uint64_t *slot, boo
     return !(*slot & 7) && end && *slot + 8 <= end;
 }
 
-_Static_assert(CPU_OFF_RT_FUSED >= 128, "call [rbx+disp32] is 6 bytes, as call rel32 + nop (t_bl_import)");
+_Static_assert(CPU_OFF_RT_FUSED - CPU_BIAS >= 128, "call [rbx+disp32] is 6 bytes, as call rel32 + nop (t_bl_import)");
 static bool t_bl_import(tctx *t, uint64_t pc, uint64_t target)
 {
     uint64_t slot;
@@ -5403,6 +6519,7 @@ static bool t_bl_import(tctx *t, uint64_t pc, uint64_t target)
     } else x_call_m(&t->b, xm(RBX, CPU_OFF_RT_FUSED));
     /* back from a native call that returned to pc + 4: the guest stands there (hao_jit_locate, signals) */
     if (t->rec_off) { t->rec_off[t->idx + 1] = (uint32_t)xb_len(&t->b); t->rec_fl[t->idx + 1] = false; t->nrec = t->idx + 2; }
+    rc_reset(t);   /* LOCAL: the call changed them */
     exit_direct(t, pc + 4);
     return true;
 }
@@ -5430,7 +6547,19 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
      * write hao_cpu.x directly. */
     t->rc_on = false;
     t->rc_pin = 0;
-    if (!jit_disabled_native) switch (BITS(i, 28, 25)) {
+    t->vpin = 0;
+    uint32_t live = t->vfp_prev ? 7u << 5 : 0;                    /* the names that still have a value: vfp_constants, the FP cache */
+    for (int s = 0; s < VC_SLOTS; s++) if (t->vreg[s] >= 0) live |= 1u << (2 + s);
+    xren_next(&t->b, live);
+    if (t->warm && !jit_disabled_native && (i & 0x5E000000) == 0x1E000000 && t_fp_fast(t, i, pc)) { ST(st_native); return 0; }
+    if (!t->warm || !vc_keeps(t, i)) vc_reset(t);
+    if (!jit_disabled_native && (i & 0xFFFEFC00) == 0x9EAE0000) {  /* LOCAL: FMOV Xd, Vn.D[1] and Vd.D[1], Xn */
+        unsigned d = BITS(i, 4, 0), n = BITS(i, 9, 5);
+        t->rc_on = true;
+        if (BIT(i, 16)) { ldx(t, RAX, n, 1, false); x_mov_st(&t->b, 8, velem(d, 8, 1), RAX); }
+        else { x_mov_ld(&t->b, 8, RAX, velem(n, 8, 1)); stx(t, d, RAX, false); }
+        ok = true;
+    } else if (!jit_disabled_native) switch (BITS(i, 28, 25)) {
     case 0x8: case 0x9:
         t->rc_on = true;
         switch (BITS(i, 25, 23)) {
@@ -5461,6 +6590,7 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         else if ((i & 0x3A000000) == 0x28000000) ok = t_ldst_pair(t, i);
         else if ((i & 0x3B000000) == 0x18000000) ok = t_ldr_lit(t, i, pc);
         else if ((i & 0x3F000000) == 0x08000000) ok = t_ordered(t, i);
+        else if ((i & 0x3F200C00) == 0x19000000) ok = t_ordered_unscaled(t, i);
         else if ((i & 0xBE000000) == 0x0C000000) { t->rc_on = false; ok = t_ldst_simd(t, i, pc); }
         break;
     case 0xA: case 0xB:
@@ -5468,7 +6598,7 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         break;
     case 0xF:
         if ((i & 0x5E000000) == 0x1E000000) ok = t_fp(t, i, pc);
-        else ok = t_simd_scalar(t, i, pc);
+        else ok = t_sha(t, i) || t_simd_scalar(t, i, pc);
         break;
     case 0x7:
         if ((i & 0xFFC08000) == 0xCE000000) ok = t_eor3_bcax(t, i);
@@ -5486,6 +6616,45 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         ST(st_native);
         return 1;
     }
+    uint64_t to;
+    if (t->warm && cond_branch(i, pc, &to)) {                   /* LOCAL: B.cond, CBZ, CBNZ, TBZ, TBNZ in a block of the JIT's */
+        int cc, r = (int)BITS(i, 4, 0), s = r == 31 ? -1 : t->rc_slot[r];
+        if (t->fcmp_left) {                                     /* on the flags of UCOMIS */
+            bool back = t->idx + 1 == t->n && to <= pc;
+            ST(st_native);
+            fcmp_branch(t, BITS(i, 3, 0) ^ (unsigned)back, back ? pc + 4 : to);
+            if (t->idx + 1 == t->n) exit_direct(t, back ? to : pc + 4);
+            t->fcmp_left--;
+            return t->idx + 1 == t->n;
+        }
+        if ((i & 0xFF000000) == 0x54000000) { fl_load(t); cc = a64_cond_to_xcc(BITS(i, 3, 0)); }
+        else {
+            fl_clobber(t);
+            if (BIT(i, 25)) {
+                unsigned bit = BIT(i, 31) << 5 | BITS(i, 23, 19);
+                if (s >= 0 && bit < 32) x_test_ri(&t->b, 0, rc_host[s], (int32_t)(1u << bit));
+                else if (s >= 0) { x_mov_rr(&t->b, 1, RCX, rc_host[s]); x_shift_ri(&t->b, XSHR, 1, RCX, 32); x_test_ri(&t->b, 0, RCX, (int32_t)(1u << (bit - 32))); }
+                else {
+                    if (r == 31) x_mov_ri(&t->b, RCX, 0); else x_mov_ld(&t->b, 1, RCX, xm(RBX, CPU_OFF_X(r) + (int32_t)(bit / 8)));
+                    x_test_ri(&t->b, 0, RCX, (int32_t)(1u << bit % 8));
+                }
+            } else {
+                int h = rc_src(t, RCX, (unsigned)r, false);
+                x_test_rr(&t->b, BIT(i, 31), h, h);
+            }
+            cc = BIT(i, 24) ? XCC_NE : XCC_E;
+        }
+        ST(st_native);
+        if (t->idx + 1 == t->n && to <= pc) {                   /* a loop: the way back is the straight one */
+            branch_on(t, cc ^ 1, pc + 4);
+            exit_direct(t, to);
+            return 1;
+        }
+        branch_on(t, cc, to);
+        if (t->idx + 1 < t->n) return 0;
+        exit_direct(t, pc + 4);
+        return 1;
+    }
     if ((i & 0x7E000000) == 0x34000000) {                       /* CBZ / CBNZ: jrcxz keeps flags */
         uint64_t target = pc + (uint64_t)(sext(BITS(i, 23, 5), 19) * 4);
         ldx(t, RCX, BITS(i, 4, 0), BIT(i, 31), false);
@@ -5494,15 +6663,17 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
             size_t next = x_jmp32(&t->b);
             x_patch8(&t->b, zero, xb_len(&t->b));
             bool saved_in = t->in_eflags, saved_dirty = t->dirty;
+            rc_state regs = rc_save(t);
             exit_direct(t, target);
             t->in_eflags = saved_in; t->dirty = saved_dirty;
             x_patch32(&t->b, next, xb_len(&t->b));
+            rc_back(t, &regs);
             ST(st_native); ST(st_cached_tests);
             return 0;
         }
         size_t jz = x_jrcxz8(&t->b);
         size_t skip = x_jmp8(&t->b);         /* rcx != 0 */
-        size_t zero = xb_len(&t->b);
+        size_t zero = x_label(&t->b, false);
         /* layout: [jrcxz Z][jmp NZ] Z: jmp to (cbz ? taken : fall) ; NZ: (cbz ? fall : taken) */
         x_patch8(&t->b, jz, zero);
         size_t zj = x_jmp32(&t->b);
@@ -5510,9 +6681,11 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         bool cbnz = BIT(i, 24);
         /* NZ path; each exit saves NZCV if its target needs it */
         bool saved_in = t->in_eflags, saved_dirty = t->dirty;
+        rc_state regs = rc_save(t);
         exit_direct(t, cbnz ? target : pc + 4);
         t->in_eflags = saved_in; t->dirty = saved_dirty;
         x_patch32(&t->b, zj, xb_len(&t->b));
+        rc_back(t, &regs);
         exit_direct(t, cbnz ? pc + 4 : target);
         ST(st_native);
         return 1;
@@ -5523,16 +6696,23 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         if (t->in_eflags && t->dirty && (exit_live(t, pc + 4) || exit_live(t, target))) fl_materialize(t);
         t->in_eflags = t->dirty = false;                        /* the test below replaces EFLAGS */
         int test_reg = RCX;
+        bool whole = false;
         if (t->idx > 0 && cached_test_pair(t->insns[t->idx - 1], i))
             test_reg = rc_src(t, RCX, BITS(i, 4, 0), false);
-        else {
+        else if (t->rc_slot[BITS(i, 4, 0)] >= 0 && BITS(i, 4, 0) != 31) {   /* LOCAL */
+            test_reg = rc_host[t->rc_slot[BITS(i, 4, 0)]];
+            if (bit >= 32) { x_mov_rr(&t->b, 1, RCX, test_reg); x_shift_ri(&t->b, XSHR, 1, RCX, 32); test_reg = RCX; }
+            whole = true;
+        } else {
             x_mov_ld(&t->b, 1, RCX, xm(RBX, CPU_OFF_X(BITS(i, 4, 0)) + (int32_t)(bit / 8)));
             if (BITS(i, 4, 0) == 31) x_mov_ri(&t->b, RCX, 0);
         }
-        x_test_ri(&t->b, 0, test_reg, 1 << (bit % 8));
+        x_test_ri(&t->b, 0, test_reg, (int32_t)(1u << (bit % (whole ? 32 : 8))));
         size_t j = x_jcc32(&t->b, BIT(i, 24) ? XCC_NE : XCC_E);
+        rc_state regs = rc_save(t);
         exit_direct(t, pc + 4);
         x_patch32(&t->b, j, xb_len(&t->b));
+        rc_back(t, &regs);
         exit_direct(t, target);
         ST(st_native);
         return 1;
@@ -5544,9 +6724,11 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
         fl_load(t);
         size_t j = x_jcc32(&t->b, a64_cond_to_xcc(cond));
         bool saved_in = t->in_eflags, saved_dirty = t->dirty;
+        rc_state regs = rc_save(t);
         exit_direct(t, pc + 4);
         t->in_eflags = saved_in; t->dirty = saved_dirty;
         x_patch32(&t->b, j, xb_len(&t->b));
+        rc_back(t, &regs);
         exit_direct(t, target);
         ST(st_native);
         return 1;
@@ -5585,6 +6767,30 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
 }
 
 /* Fetch a block's instructions; returns count. */
+/* LOCAL ADDITION: the instructions of a block made by the JIT. It goes on behind a conditional branch forward, as long as
+ * the code there is not reached another way: up to the target of an earlier branch of the block, and not over the head of a
+ * loop. So nothing is translated twice, and the straight way needs no jump, no exit, no second entry and no reloading: blocks
+ * ended about every fifth instruction before. A function of the instructions alone, as hao_jit_locate and entry_map_at repeat it. */
+static int fetch_run(uint64_t pc, const hao_image *im, uint32_t *insns)
+{
+    int n = 0, sides = 0;
+    uint64_t joins[MAX_SIDES], to;
+    while (n < MAX_BLOCK_INSNS) {
+        uint64_t a = pc + 4u * (unsigned)n;
+        if (!im_has_code(im, a)) break;
+        for (int k = 0; k < sides; k++) if (joins[k] == a) return n;
+        memcpy(&insns[n], hao_code_ptr_im(im, a), 4);
+        uint32_t i = insns[n++];
+        if (!is_block_end(i)) continue;
+        bool cond = cond_branch(i, a, &to);
+        if (!cond && (i & 0xFC000000) == 0x14000000) to = a + (uint64_t)(sext(BITS(i, 25, 0), 26) * 4);
+        else if (!cond) break;
+        if (to > pc && to <= a) return (int)((to - pc) / 4);    /* a loop's head: the block ends before it */
+        if (!cond || to <= a || sides == MAX_SIDES) break;
+        joins[sides++] = to;
+    }
+    return n;
+}
 static int fetch_block(uint64_t pc, hao_image *im, uint32_t *insns)
 {
     int n = 0;
@@ -5596,7 +6802,7 @@ static int fetch_block(uint64_t pc, hao_image *im, uint32_t *insns)
             /* Look ahead only inside immutable image code, with room for
              * the second instruction and with the same boundary check. */
             uint64_t next = a + 4;
-            if (im && n < MAX_BLOCK_INSNS && im_has_code(im, next)) {
+            if (im && !im->generated && n < MAX_BLOCK_INSNS && im_has_code(im, next)) {
                 uint32_t second;
                 memcpy(&second, hao_code_ptr_im(im, next), 4);
                 if (cached_test_pair(insns[n - 1], second)) insns[n++] = second;
@@ -5611,8 +6817,11 @@ static int fetch_block(uint64_t pc, hao_image *im, uint32_t *insns)
 static void emit_block(tctx *t, uint64_t pc, const uint32_t *insns, int n)
 {
     if (!t->dry || !t->im) t->im = t->win ? NULL : hao_image_for_code(pc);   /* hao_jit_locate passes it */
+    if (!t->im || t->im->generated != t->cells) t->warm = t->cells = false;
     bool live = n > 0 ? block_end_live(t, pc, insns, n) : true;   /* n == 0: the image was released under the fetch */
     for (int k = n - 1; k >= 0; k--) {
+        uint64_t to;
+        if (t->warm && k < n - 1 && !live && cond_branch(insns[k], pc + 4u * (unsigned)k, &to)) live = exit_live(t, to);
         t->live_out[k] = live;
         int e = flag_effect(insns[k]);
         if (e & FL_WRITE) live = false;
@@ -5622,10 +6831,19 @@ static void emit_block(tctx *t, uint64_t pc, const uint32_t *insns, int n)
     t->vfp_consts = false;
     t->insns = insns;
     t->n = n;
+    t->first = pc;
+    t->ncold = t->nsides = t->nhelps = t->fcmp_left = 0;
+    t->vneed = 0;
+    t->b.ren = NULL;
+    if (t->warm && (t->cpu & HAO_CPU_AVX2)) xren_init(&t->b, &t->ren, cpu_xm(RBX, CPU_OFF_V(0)).disp);
+    vc_reset(t);
     t->skip = 0;
     /* the register cache starts empty; what each instruction leaves live */
+    find_successors(t, pc, insns, n);
     uint32_t rlive = 0;
-    for (int k = n - 1; k >= 0; k--) {
+    for (int k = 0; k < t->nsucc; k++) if (t->succ[k].idx >= n - 1) rlive |= map_regs(t->succ[k].map);
+    for (int k = n - 1, s = t->nsucc - 1; k >= 0; k--) {
+        for (; s >= 0 && t->succ[s].idx >= k; s--) if (k < n - 1 && carried(t, s)) rlive |= map_regs(t->succ[s].map);
         t->rc_live[k] = rlive;
         t->rc_kill[k] = rc_writes(insns[k]);
         rlive = rc_reads(insns[k]) | (rlive & ~t->rc_kill[k]);
@@ -5633,10 +6851,36 @@ static void emit_block(tctx *t, uint64_t pc, const uint32_t *insns, int n)
     t->rc_tick = 0;
     rc_reset(t);
     t->nlits = 0;
+    if (t->cells && t->im && t->im->generated && live) {
+        /* LOCAL: entered from a cell's code_fl with NZCV in EFLAGS; the ordinary entry is behind this */
+        t->in_eflags = t->dirty = true;
+        fl_materialize(t);
+        t->in_eflags = false;
+    }
+    t->entry = xb_len(&t->b);
+    t->map = t->warm ? entry_map(insns, n) : NO_REGS;
+    entry_loads(t, t->map);
+    t->body = xb_len(&t->b);
+    if (seen_on && !t->win && t->im && !t->im->generated) {
+        /* LOCAL (ahead.inc): the block ran: cmpb $0, seen(%rip); jne past; movb $1, seen(%rip). Asked before it is written: threads that
+         * run the same loop and all write to one byte take it from each other's caches each time, and were ten times slower for it.
+         * The app's flags are in memory here. */
+        int64_t at = (int64_t)((intptr_t)t->b.p + t->wdelta), first = at - (int64_t)xb_len(&t->b);
+        int32_t rel = (int32_t)((int64_t)(uintptr_t)seen + ((first - (int64_t)(uintptr_t)cache) >> 4) - (at + 7));
+        for (int w = 0; w < 2; w++, rel -= 9) {
+            xb_u8(&t->b, w ? 0xC6 : 0x80); xb_u8(&t->b, w ? 0x05 : 0x3D);
+            for (int q = 0; q < 4; q++) xb_u8(&t->b, (uint8_t)(rel >> (8 * q)));
+            xb_u8(&t->b, (uint8_t)w);
+            if (!w) { xb_u8(&t->b, 0x75); xb_u8(&t->b, 7); }
+        }
+    }
     int k;
     for (k = 0; k < n; k++) {
         t->idx = k;
-        if (t->rec_off) { t->rec_off[k] = (uint32_t)xb_len(&t->b); t->rec_fl[k] = t->in_eflags && t->dirty; t->nrec = k + 1; }
+        if (t->rec_off) {
+            t->rec_off[k] = t->fcmp_left ? UINT32_MAX : (uint32_t)xb_len(&t->b);      /* its branches belong to the FCMP: only that has NZCV */
+            t->rec_fl[k] = t->in_eflags && t->dirty; t->nrec = k + 1;
+        }
         if (t->skip) { t->skip--; ST(st_native); ST(st_fused); continue; }   /* folded into an earlier instruction */
         if (translate_insn(t, insns[k], pc + 4u * (unsigned)k)) break;
     }
@@ -5645,8 +6889,10 @@ static void emit_block(tctx *t, uint64_t pc, const uint32_t *insns, int n)
         if (t->rec_off) { t->rec_off[n] = (uint32_t)xb_len(&t->b); t->rec_fl[n] = t->in_eflags && t->dirty; t->nrec = n + 1; }
         exit_direct(t, pc + 4u * (unsigned)n);
     }
+    if (t->ncold) cold_parts(t);
     if (t->nlits) closure_pool(t);
     if (t->dry) return;
+    if (t->ahead) return;
     if (t->im) __atomic_fetch_add(&t->im->jit_blocks, 1, __ATOMIC_RELAXED);   /* AOT use records (aot_use.c) */
     st_blocks++;
     st_insns += (uint64_t)n;
@@ -5718,21 +6964,70 @@ static inline void closure_drain_noted(void)
     if (__atomic_load_n(&closure_npend, __ATOMIC_ACQUIRE)) closure_drain();
 }
 
-#define BURST 8
+/* LOCAL: blocks are made ahead in the order of how likely they run, as long as that is worth it: a block made for nothing costs
+ * 2 to 3 us, one asked for later opens the code for writing once more (10 to 15 us). Measured in the processes of a browser, given
+ * that the block before ran: behind a call 97 %, the target of B and BL 96 %, behind a conditional branch that ends the block 73 %,
+ * a loop's head 75 %, the target of a branch forward 73 % within 64 bytes, 28 % within 256 and 12 % farther; one that ends in BRK (a
+ * failed check) never. Before, breadth first, half of all blocks were made for nothing. */
+#ifndef BURST_P
+#define BURST_P 64          /* of 256 */
+#endif
+#define BURST 40
 #define BURST_LINKS 128
-typedef struct { uint64_t pc; uint8_t *code; } burst_blk;
+#define GEN_BURST 6   /* LOCAL: generated code: blocks written together. Code that is not finished yet will be announced, and dropped then */
+typedef struct { uint64_t pc, map; uint8_t *code; uint32_t entry, body; bool warm; gen_exits exits; } burst_blk;
 
 /* jit_lock held: emit the block at p into the write mapping at w (base_slot: the image's base slot as
  * seen there, when it has one), recording its direct exits in links. 0 and *len, or 1 when it did not fit
  * and 2 when it overflowed otherwise. Not inlined: its context and instructions stay out of translate's
  * frame, which runs deep in native stacks (guest/faultstack). */
+typedef struct { uint64_t pc; uint32_t p; } burst_next;
+/* the block at pc fails a check: BRK, or a call that does not return */
+static bool ends_in_trap(const hao_image *im, uint64_t pc)
+{
+    uint32_t i = 0, was;
+    for (int k = 0; k < 16; k++, pc += 4) {
+        if (!im_has_code(im, pc)) return true;
+        was = i;
+        memcpy(&i, hao_code_ptr_im(im, pc), 4);
+        if (i >> 21 == 0x6A1 || !i) return true;                          /* BRK, UDF #0 */
+        if (k && (was & 0xFC000000) == 0x94000000) return false;          /* a call, and code behind it */
+        if (is_block_end(i) && (i & 0xFC000000) != 0x94000000) return false;
+    }
+    return false;
+}
+/* where a block's n instructions at pc lead, and how likely, in 256ths */
+static int burst_nexts(const hao_image *im, uint64_t pc, const uint32_t *insns, int n, burst_next *out)
+{
+    int c = 0;
+    uint64_t to;
+    for (int k = 0; k < n; k++) {
+        uint32_t i = insns[k];
+        uint64_t a = pc + 4u * (unsigned)k;
+        if (cond_branch(i, a, &to)) {
+            uint32_t p = to <= a ? 190 : to - a < 64 ? 185 : to - a < 256 ? 72 : 30;
+            if (to > a && (i & 0x7D000000) == 0x35000000) p = p * 3 / 4;  /* CBNZ, TBNZ: rather not taken */
+            out[c++] = (burst_next){to, p};
+            if (k == n - 1) out[c++] = (burst_next){a + 4, 187};
+        } else if (k == n - 1) {
+            if ((i & 0x7C000000) == 0x14000000) out[c++] = (burst_next){a + (uint64_t)(sext(BITS(i, 25, 0), 26) * 4), 246};
+            else if ((i & 0xFF000000) == 0x54000000) out[c++] = (burst_next){a + (uint64_t)(sext(BITS(i, 23, 5), 19) * 4), 246};
+            else if (!is_block_end(i)) out[c++] = (burst_next){a + 4, 235};
+            /* a call (BL, BLR, BLRAx): where it returns to. No direct exit leads there, so it would need a burst of its own */
+            if (((i & 0xFC000000) == 0x94000000 || (i & 0xFEFFF000) == 0xD63F0000)) out[c++] = (burst_next){a + 4, 248};
+        }
+    }
+    int m = 0;
+    for (int k = 0; k < c; k++) if (im_has_code(im, out[k].pc) && !ends_in_trap(im, out[k].pc)) out[m++] = out[k];
+    return m;
+}
 __attribute__((noinline)) static int burst_emit(uint64_t p, hao_image *im, uint8_t *w, uint8_t *base_slot, size_t room,
-                                                struct aot_link *links, int *nlinks, size_t *len, intptr_t wdelta)
+                                                struct aot_link *links, int *nlinks, size_t *len, intptr_t wdelta,
+                                                burst_blk *blk, burst_next *next, int *nnext)
 {
     uint32_t insns[MAX_BLOCK_INSNS];
-    int n = fetch_block(p, im, insns);
     tctx t;
-    memset(&t, 0, sizeof t);
+    memset(&t, 0, TCTX_CLEAR);
     t.cpu = jit_cpu;
     if (im) {
         /* written through the W^X write mapping: the base slot is addressed rip-relative, at the same distance */
@@ -5741,17 +7036,34 @@ __attribute__((noinline)) static int burst_emit(uint64_t p, hao_image *im, uint8
     }
     t.links = links;
     t.caplinks = BURST_LINKS;
+    t.cells = im && im->generated && cell_room(MAX_SIDES + 4);
+    t.warm = t.cells || (im && im_warm(im));
+    int n = t.warm ? fetch_run(p, im, insns) : fetch_block(p, im, insns);
+    if (t.cells) (void)cell_for(p, entry_map(insns, n));      /* its own: a branch made later must find both entries */
     t.wknown = true;
     t.wdelta = wdelta;
+    t.ahead = !next;                                         /* ahead.inc */
     xb_init(&t.b, w, room);
     emit_block(&t, p, insns, n);
     if (t.b.overflow) return t.b.p >= t.b.end ? 1 : 2;
+    if (t.b.bad && im && im->generated) return 2;            /* LOCAL: translated ahead, it may be anything */
     if (t.b.bad) {
         hao_diag_prefix(HAO_DIAG);
         fprintf(HAO_DIAG, "x86 encoder rejected an operand or displacement in the block at %#llx\n", (unsigned long long)p);
         abort();
     }
+    if (t.body - t.entry != entry_loads_len(t.map)) {
+        fprintf(HAO_DIAG, "hao: the entry of the block at %#llx is %zu bytes long, not %zu\n", (unsigned long long)p, t.body - t.entry, entry_loads_len(t.map));
+        abort();
+    }
+    if (!next && t.nlits) return 2;                          /* a Swift entry may have to be made: in the ordinary way */
     *nlinks = t.nlinks;
+    *nnext = next && im && n > 0 ? burst_nexts(im, p, insns, n, next) : 0;
+    blk->entry = (uint32_t)t.entry;
+    blk->body = (uint32_t)t.body;
+    blk->map = t.map;
+    blk->warm = t.warm;
+    blk->exits = t.exits;
     *len = xb_len(&t.b);
     for (int k = 0; k < t.nlits; k++)   /* the block is committed: its caller writes nothing else there */
         if (t.lits[k].guest & 1) closure_note(w + wdelta + t.lits[k].lit, t.lits[k].guest & ~1ull);
@@ -5760,30 +7072,38 @@ __attribute__((noinline)) static int burst_emit(uint64_t p, hao_image *im, uint8
 
 /* the code of the burst's block for pc, or NULL (not inlined: vectorized in place, it spilled the table
  * onto translate's frame) */
-__attribute__((noinline)) static void *burst_find(const burst_blk *b, unsigned n, uint64_t pc)
+__attribute__((noinline)) static void *burst_find(const burst_blk *b, unsigned n, uint64_t pc, bool ordinary)
 {
     for (unsigned j = 0; j < n; j++)
-        if (b[j].pc == pc) return b[j].code;
+        if (b[j].pc == pc) return b[j].code + (ordinary ? b[j].entry : b[j].body);   /* LOCAL: images only */
     return NULL;
 }
 
 /* jit_lock held: enter a burst's blocks in the translation table; the first one's code, or NULL. Not
  * inlined: insert's frame would join translate's, which runs deep in native stacks (guest/faultstack) */
-__attribute__((noinline)) static void *burst_publish(const burst_blk *b, unsigned n)
+__attribute__((noinline)) static void *burst_publish(const burst_blk *b, unsigned n, bool gen, bool mark)
 {
     void *first = NULL;
     for (unsigned j = 0; j < n; j++) {
-        if (!insert(b[j].pc, b[j].code)) { cache_exhausted(); break; }
-        rmap_add(b[j].code, b[j].pc);
-        if (!j) first = b[j].code;
+        if (mark) gen_mark(b[j].pc);
+        void *code = b[j].code + b[j].entry;
+        if (!insert(b[j].pc, code)) { cache_exhausted(); break; }
+        if (b[j].warm && mark) {   /* with NZCV not saved: the block saves it first (then the loads come again), or needs none */
+            void *body = b[j].code + b[j].body;
+            cell_set(b[j].pc, code, b[j].code, body, b[j].entry ? (void *)b[j].code : body, b[j].map);
+        }
+        if (gen) gen_map_add(b[j].code, b[j].pc | !b[j].warm, b[j].exits);
+        else rmap_add(b[j].code, b[j].pc | !b[j].warm);
+        if (!j) first = code;
     }
     return first;
 }              /* direct exits of one block: at most one per instruction, and the fall-through */
 static void *translate(uint64_t pc)
 {
-    if (__atomic_load_n(&cache_full, __ATOMIC_ACQUIRE)) return NULL;
-    if (table_used >= TABLE_MAX) { cache_exhausted(); return NULL; }
     hao_image *im = hao_image_for_code(pc);
+    bool gen = im && im->generated && gen_arenas[0].lo;       /* LOCAL: its own space (gen_turn) */
+    if (!gen && __atomic_load_n(&cache_full, __ATOMIC_ACQUIRE)) return NULL;
+    if (table_used >= TABLE_MAX) { cache_exhausted(); return NULL; }
     if (im && !im->jit_slot) {
         /* fill and claim the slot before publishing it (see jit_lock) */
         uint8_t *slot = cache_alloc(16);
@@ -5792,61 +7112,78 @@ static void *translate(uint64_t pc)
         __atomic_store_n(&im->jit_slot, slot, __ATOMIC_RELEASE);
     }
     size_t avail;
-    uint8_t *start = block_open(&avail);
+    if (gen && (size_t)(gen_arenas[gen_cur].hi - gen_arenas[gen_cur].ptr) < 2 * (size_t)MAX_BLOCK_BYTES && !gen_turn()) return NULL;   /* interpreted for now */
+    uint8_t **const fill = gen ? &gen_arenas[gen_cur].ptr : &cache_ptr, *const fill_end = gen ? gen_arenas[gen_cur].hi : cache_end;
+    uint8_t *start = block_open(*fill, fill_end, &avail);
     if (!start) { cache_exhausted(); return NULL; }
-    size_t room = avail < BURST * (size_t)MAX_BLOCK_BYTES ? avail : BURST * (size_t)MAX_BLOCK_BYTES;
+    size_t room = avail < 16 * (size_t)MAX_BLOCK_BYTES ? avail : 16 * (size_t)MAX_BLOCK_BYTES;
     hao_wx_win win;
     uint8_t *w = hao_wx_begin(start, room, &win);
     if (!w) return NULL;   /* frozen: interpreted */
     static struct aot_link links[BURST_LINKS];               /* jit_lock */
     static struct { uint8_t *site; uint64_t target; } exits[BURST * BURST_LINKS];
-    static uint64_t queue[BURST * BURST_LINKS + 1];
+    static burst_next queue[256];
     static burst_blk made_blk[BURST];   /* published after the write is closed */
-    unsigned nexit = 0, qn = 0, qi = 0, made = 0;
-    queue[qn++] = pc;
-    while (qi < qn && made < BURST) {
-        uint64_t p = queue[qi++];
-        if (made && (burst_find(made_blk, made, p) || !im || hao_image_for_code(p) != im || im->aot || hao_is_trap(p) || lookup(p) || table_used + made >= TABLE_MAX))
+    unsigned nexit = 0, qn = 0, made = 0;
+    queue[qn++] = (burst_next){pc, 256};
+    while (qn && made < BURST) {
+        unsigned best = 0;
+        for (unsigned k = 1; k < qn; k++) if (queue[k].p > queue[best].p) best = k;
+        const uint64_t p = queue[best].pc;
+        const uint32_t chance = queue[best].p;
+        queue[best] = queue[--qn];
+        if (made && im && im->generated && made >= GEN_BURST) break;
+        if (made && (burst_find(made_blk, made, p, true) || !im || hao_image_for_code(p) != im || im->aot || hao_is_trap(p) || lookup(p) || table_used + made >= TABLE_MAX))
             continue;
-        uint8_t *cur = cache_ptr > start ? (uint8_t *)(((uintptr_t)cache_ptr + 15) & ~(uintptr_t)15) : start;
+        uint8_t *cur = *fill > start ? (uint8_t *)(((uintptr_t)*fill + 15) & ~(uintptr_t)15) : start;
         size_t left = (size_t)(start + room - cur), broom = left < MAX_BLOCK_BYTES ? left : MAX_BLOCK_BYTES;
         if (made && broom < MAX_BLOCK_BYTES) break;
         size_t len;
-        int nl, r = burst_emit(p, im, w + (cur - start), w + ((uint8_t *)(im ? im->jit_slot : NULL) - start), broom, links, &nl, &len, (intptr_t)start - (intptr_t)w);
+        burst_next next[MAX_SIDES + 4];
+        int nnext = 0;
+        int nl, r = burst_emit(p, im, w + (cur - start), w + ((uint8_t *)(im ? im->jit_slot : NULL) - start), broom, links, &nl, &len, (intptr_t)start - (intptr_t)w,
+                               &made_blk[made], next, &nnext);
         if (r) {
             if (made) break;   /* the burst ends before it */
             hao_wx_end(&win, 0);
             /* nothing was claimed. At the end of the cache the block did not
              * fit; otherwise an internal rel8 was out of range or the block
              * outgrew MAX_BLOCK_BYTES (a hao bug) */
-            if (r == 1 && broom == avail) cache_exhausted();
+            if (r == 1 && broom == avail && !gen) cache_exhausted();
             else __atomic_fetch_or(&warn_pending, WARN_OVERFLOW, __ATOMIC_RELAXED);
             return NULL;
         }
-        block_commit(cur, len);
+        block_commit(fill, fill_end, cur, len);
         st_bytes += len;
         made_blk[made].pc = p;
         made_blk[made++].code = cur;
         for (int k = 0; k < nl && nexit < BURST * BURST_LINKS; k++) {
             exits[nexit].site = cur + links[k].site;
             exits[nexit++].target = links[k].target;
-            if (qn < BURST * BURST_LINKS + 1) queue[qn++] = links[k].target;
+        }
+        for (int k = 0; k < nnext; k++) {
+            next[k].p = next[k].p * chance >> 8;
+            if (next[k].p >= BURST_P && qn < sizeof queue / sizeof *queue) queue[qn++] = next[k];
         }
     }
     /* direct exits to translated code: chained now (the dispatcher would, one write each) */
     for (unsigned k = 0; k < nexit && !hao_opt.no_chain; k++) {
-        void *next = burst_find(made_blk, made, exits[k].target);
-        if (!next) next = lookup(exits[k].target);
-        uintptr_t site = (uintptr_t)exits[k].site;
+        uintptr_t site = (uintptr_t)exits[k].site & ~(uintptr_t)1;
+        bool ordinary = (uintptr_t)exits[k].site & 1;                                          /* t_branch */
+        void *next = burst_find(made_blk, made, exits[k].target, ordinary);
+        if (!next && (next = lookup(exits[k].target)) && !ordinary && im && im_warm(im) && im_has_code(im, exits[k].target)) next = image_warm(exits[k].target, next);
         if (!next || (site & 3) || hao_is_trap(exits[k].target) ||
             (uintptr_t)next < (uintptr_t)cache || (uintptr_t)next >= (uintptr_t)cache_end) continue;
         int32_t rel = (int32_t)((intptr_t)next - (intptr_t)(site + 4));
         memcpy(w + (site - (uintptr_t)start), &rel, 4);
         st_links++;
     }
-    hao_wx_end(&win, made ? (size_t)(cache_ptr - start) : 0);
+    hao_wx_end(&win, made ? (size_t)(*fill - start) : 0);
     /* published only now: no write view of their code is left */
-    return burst_publish(made_blk, made);
+#ifdef HAO_PROFILE
+    if (gen) pf_gen_blocks += made;
+#endif
+    return burst_publish(made_blk, made, gen, !im || im->generated);
 }
 
 /* Which guest instruction a host pc inside translated code belongs to.
@@ -5949,8 +7286,10 @@ static uint64_t aot_cpu_at(const hao_image *im, uint64_t code);
 /* xhost (when not NULL): the register cache at a (jit.c rc_note), all -1 if
  * not located; at_start: a is where the instruction's code begins, nothing
  * of it executed. */
-static bool locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host, int8_t *xhost, bool *at_start)
+static void ahead_map_of(uint64_t a, const rment **map, uint32_t *n);
+static bool locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host, int8_t *xhost, bool *at_start, hao_vregs_at *vat)
 {
+    if (vat) { memset(vat->full, 0, sizeof vat->full); memset(vat->low, -1, sizeof vat->low); }
     if (xhost) memset(xhost, -1, 32);
     if (at_start) *at_start = false;
     uint64_t gpc;
@@ -5961,10 +7300,15 @@ static bool locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host, int8_t *
         *flags_in_host = gfl;
         return true;
     }
-    if (!cache || a < (uint64_t)(uintptr_t)cache || a >= (uint64_t)(uintptr_t)cache_end) return false;
+    if (!cache || a < (uint64_t)(uintptr_t)cache || a >= (uint64_t)(uintptr_t)cache_top) return false;
     uint64_t code, pc;
-    if (!aot_lazy_locate(a, &code, &pc)) {
-        uint32_t n = __atomic_load_n(&rmap_n, __ATOMIC_ACQUIRE);
+    bool warm = false;
+    gen_exits exits = {{0}};
+    const gen_arena *ga = gen_arena_of(a);
+    if (ga || !aot_lazy_locate(a, &code, &pc)) {
+        const rment *rmap = ga ? ga->map : rmap_all;
+        uint32_t n = !rmap ? 0 : __atomic_load_n(ga ? &ga->n : &rmap_n, __ATOMIC_ACQUIRE);
+        if (!ga) ahead_map_of(a, &rmap, &n);
         if (!n || rmap[0].code > a) return false;
         uint32_t lo = 0, hi = n - 1;               /* last entry with code <= a */
         while (lo < hi) {
@@ -5972,15 +7316,21 @@ static bool locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host, int8_t *
             if (rmap[mid].code <= a) lo = mid; else hi = mid - 1;
         }
         code = rmap[lo].code, pc = rmap[lo].pc;
+        warm = !(pc & 1);
+        pc &= ~1ull;
+        if (warm && ga) exits = ga->exits[lo];
     }
     hao_image *im = hao_image_for_code_peek(pc);
     if (!im) return false;
     uint32_t insns[MAX_BLOCK_INSNS], off[MAX_BLOCK_INSNS + 1];
     bool fl[MAX_BLOCK_INSNS + 1];
-    int ni = fetch_block(pc, im, insns);
+    int ni = warm ? fetch_run(pc, im, insns) : fetch_block(pc, im, insns);
     tctx t;
-    memset(&t, 0, sizeof t);
+    memset(&t, 0, TCTX_CLEAR);
     t.dry = true;
+    t.warm = warm;
+    t.cells = warm && ga;
+    t.exits = exits;
     t.cpu = aot_cpu_at(im, code);
     t.im = im;
     t.rec_off = off;
@@ -5989,6 +7339,10 @@ static bool locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host, int8_t *
     t.base_slot = im->jit_slot;
     int8_t map[32];
     t.loc_map = xhost ? map : NULL;
+    struct vloc vl;
+    memset(&vl, 0, sizeof vl);
+    memset(vl.vreg, -1, sizeof vl.vreg);
+    if (vat) { t.loc_v = &vl; t.ren.note = &vl.ren; t.ren.note_at = a - code; }
     t.loc_rel = a - code;
     xb_init_count(&t.b, (const void *)(uintptr_t)code, MAX_BLOCK_BYTES);
     bool ok = false;
@@ -5996,22 +7350,59 @@ static bool locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host, int8_t *
         emit_block(&t, pc, insns, ni);
         uint64_t rel = a - code;
         if (!t.b.overflow && rel < xb_len(&t.b) && t.nrec) {
+            if (vat && t.b.ren) {
+                memcpy(vat->full, vl.ren.full, sizeof vat->full);
+                for (int s = 0; s < VC_SLOTS; s++) if (vl.vreg[s] >= 0 && vl.ren.map[VC_XMM(s)] >= 0) vat->low[vl.ren.map[VC_XMM(s)]] = (int8_t)(vl.vreg[s] | vl.vdbl[s] << 5);
+            }
             int k = t.nrec - 1;
             while (k > 0 && off[k] > rel) k--;
+            for (int q = t.ncold - 1; q >= 0; q--) {
+                if (t.cold[q].at < 0 || (uint64_t)t.cold[q].at > rel) continue;
+                *guest_pc = pc + 4u * (unsigned)t.cold[q].pos;
+                *flags_in_host = t.cold[q].fl;
+                if (xhost) memcpy(xhost, map, sizeof map);
+                return true;
+            }
             *guest_pc = pc + 4u * (unsigned)k;
-            *flags_in_host = fl[k];
+            *flags_in_host = fl[k] || rel < t.entry;
             if (xhost) memcpy(xhost, map, sizeof map);
-            if (at_start) *at_start = off[k] == rel;
+            if (at_start) *at_start = off[k] == rel && (!k || off[k - 1] != rel);   /* LOCAL: not the second of a pair emitted as one */
             ok = true;
         }
     }
     return ok;
 }
 
-bool hao_jit_locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host) { return locate(a, guest_pc, flags_in_host, NULL, NULL); }
+/* LOCAL ADDITION: a thread stopped in a shared stub before it stored cpu.pc or NZCV: both, from its host registers */
+bool hao_jit_stub_state(const _STRUCT_X86_THREAD_STATE64 *hs, uint64_t *guest_pc, bool *flags_in_host)
+{
+    uint64_t a = hs->__rip;
+    if (!cells || a < (uint64_t)(uintptr_t)exit_stub || a > (uint64_t)(uintptr_t)probe_stub) return false;
+    *flags_in_host = false;
+    if (a == (uint64_t)(uintptr_t)probe_stub || a == (uint64_t)(uintptr_t)dropped_stub) { *guest_pc = hs->__rax; return true; }
+    if (a >= (uint64_t)(uintptr_t)exit_site_stub && a < (uint64_t)(uintptr_t)exit_site_end) {
+        uint64_t at = a == (uint64_t)(uintptr_t)exit_site_stub ? *(const uint64_t *)(uintptr_t)hs->__rsp : hs->__rcx;
+        *guest_pc = *(const uint64_t *)(uintptr_t)at << 16 >> 16;
+        return true;
+    }
+    if (a < (uint64_t)(uintptr_t)miss_stub || a >= (uint64_t)(uintptr_t)miss_end) return false;
+    if (a < (uint64_t)(uintptr_t)miss_fl_stub && a >= miss_stored) return false;   /* both are stored */
+    *guest_pc = ((const cell *)(uintptr_t)hs->__rcx)->pc;
+    *flags_in_host = a >= (uint64_t)(uintptr_t)miss_fl_stub;
+    return true;
+}
+bool hao_jit_locate(uint64_t a, uint64_t *guest_pc, bool *flags_in_host) { return locate(a, guest_pc, flags_in_host, NULL, NULL, NULL); }
 bool hao_jit_locate_regs(uint64_t a, uint64_t *guest_pc, bool *flags_in_host, int8_t xhost[32], bool *at_start)
 {
-    return locate(a, guest_pc, flags_in_host, xhost, at_start);
+    return locate(a, guest_pc, flags_in_host, xhost, at_start, NULL);
+}
+/* LOCAL: see runtime.h */
+bool hao_jit_locate_vregs(uint64_t a, hao_vregs_at *v)
+{
+    uint64_t pc;
+    bool fl, start;
+    int8_t x[32];
+    return locate(a, &pc, &fl, x, &start, v);
 }
 
 /* The register cache of the mapped AOT block holding code offset off, by
@@ -6034,7 +7425,7 @@ static bool mapped_regs(const aot_resident *r, uint64_t off, int8_t *xhost)
     bool flags[MAX_BLOCK_INSNS + 1];
     int8_t map[32];
     tctx t;
-    memset(&t, 0, sizeof t);
+    memset(&t, 0, TCTX_CLEAR);
     t.dry = true;
     t.mapped_text = true;
     t.pic = true;
@@ -6516,7 +7907,7 @@ static bool aot_install(hao_image *im, const hao_aot_view *v, char *why, size_t 
         aot_publish(im, code, cs, v->hdr->cpu_profile);
         for (; k < nb; k++)
             if (!insert(im->base + v->ents[k].guest_off, code + v->ents[k].code_off)) { cache_exhausted(); break; }
-        for (uint32_t j = 0; order && j < nb; j++) rmap_add(code + v->ents[order[j]].code_off, im->base + v->ents[order[j]].guest_off);
+        for (uint32_t j = 0; order && j < nb; j++) rmap_add(code + v->ents[order[j]].code_off, (im->base + v->ents[order[j]].guest_off) | 1);   /* LOCAL: 1: without a second entry (locate) */
         st_aot_blocks += k;
     } else
         avail = cache_ptr < cache_end ? (size_t)(cache_end - cache_ptr) : 0;
@@ -7303,7 +8694,7 @@ static int aot_generate(hao_image *im, const uint8_t *gen, int dfd, const hao_ao
     uint32_t *lits = NULL;   /* code offsets of the blocks' literals (closure_pool) */
     size_t nlits = 0, caplits = 0;
     tctx t;
-    memset(&t, 0, sizeof t);
+    memset(&t, 0, TCTX_CLEAR);
     t.cpu = cpu & hao_cpu_features() & HAO_CPU_JIT;   /* never a feature this host cannot check by running */
     if (!work || !seen) goto oom;
 #define PUSH(a) do { uint64_t _a = (a); if (hao_image_for_code(_a) == im && !(_a & 3) && !seen[(_a - im->base) / 4]) { \
@@ -7827,12 +9218,12 @@ static void stub_unwind_register(uint8_t *eh, size_t size, uint64_t begin, uint6
 static void build_stubs(void)
 {
     xbuf b;
-    xb_init(&b, cache_ptr, 2048);
+    xb_init(&b, cache_ptr, 3072);
     /* int enter(hao_cpu *cpu, void *code) */
     void *enter = cache_ptr;
     x_push_r(&b, RBP); x_push_r(&b, RBX); x_push_r(&b, R12); x_push_r(&b, R13); x_push_r(&b, R14); x_push_r(&b, R15);
     x_alu_ri(&b, XSUB, 1, RSP, 8);     /* alignment; translated code keeps the MXCSR there (MXCSR_SLOT) */
-    x_mov_rr(&b, 1, RBX, RDI);
+    x_lea(&b, 1, RBX, xm(RDI, CPU_BIAS));
     /* rt_bind has installed this entry's per-thread cache. Its mapping
      * outlives every chain; helpers preserve r12 by the host ABI. Nested
      * entries (callbacks/signals) save and restore it here. Guest integer
@@ -7847,9 +9238,31 @@ static void build_stubs(void)
     x_pop_r(&b, R15); x_pop_r(&b, R14); x_pop_r(&b, R13); x_pop_r(&b, R12); x_pop_r(&b, RBX); x_pop_r(&b, RBP);
     x_ret(&b);
     while (xb_len(&b) & 15) x_int3(&b);
+    dropped_stub = b.p;             /* rax = the target (every jump through an entry has it there); no chain site */
+    x_mov_st(&b, 8, xm(RBX, CPU_OFF_PC), RAX);
+    x_mov_ri(&b, RAX, HAO_EXIT_BRANCH);
+    x_mov_mi(&b, 8, xm(RBX, CPU_OFF_SCRATCH0), 0);
+    x_jmp_m(&b, xm(RBX, CPU_OFF_RT_EXIT));
+    while (xb_len(&b) & 15) x_int3(&b);
+    /* LOCAL: a direct exit that is not chained yet (cold_parts): the return address points at its target and site */
+    exit_site_stub = b.p;
+    x_pop_r(&b, RCX);
+    x_mov_ld(&b, 8, RAX, xm(RCX, 0));
+    x_mov_rr(&b, 1, RDX, RAX);
+    x_shift_ri(&b, XSHL, 1, RAX, 16); x_shift_ri(&b, XSHR, 1, RAX, 16);
+    x_mov_st(&b, 8, xm(RBX, CPU_OFF_PC), RAX);
+    exit_site_end = b.p;
+    x_shift_ri(&b, XSHR, 1, RDX, 48);
+    x_mov_rr(&b, 0, RAX, RDX); x_alu_ri(&b, XAND, 0, RAX, 1);
+    x_shift_ri(&b, XSHR, 0, RDX, 1);
+    x_alu_rr(&b, XSUB, 1, RCX, RDX); x_alu_rr(&b, XOR_, 1, RCX, RAX);
+    x_mov_st(&b, 8, xm(RBX, CPU_OFF_SCRATCH0), RCX);
+    x_mov_ri(&b, RAX, HAO_EXIT_BRANCH);
+    x_jmp_m(&b, xm(RBX, CPU_OFF_RT_EXIT));
+    while (xb_len(&b) & 15) x_int3(&b);
     /*
      * The probe stub: an indirect exit (exit_indirect) whose jump-cache slot
-     * did not hold its target. rax = target (already in cpu.pc), rdx = the
+     * did not hold its target. rax = target (stored in cpu.pc first), rdx = the
      * slot index * 4, NZCV in memory.
      *
      * It probes the current translation table as lookup() does (thash,
@@ -7875,8 +9288,34 @@ static void build_stubs(void)
      * the return address, which is looked up in the jump cache and else
      * probed again from the top, as an indirect branch to it would be.
      */
+    /* LOCAL: an exit_cell whose target has no translation: rcx = the cell. Until cpu.pc and the flags are stored a signal
+     * needs hao_jit_stub_state. */
+    size_t to_probe[2];
+    for (int k = 0; k < 2; k++) {
+        if (k) miss_fl_stub = b.p; else miss_stub = b.p;
+        x_mov_ld(&b, 8, RAX, xm(RCX, 0));
+        x_mov_st(&b, 8, xm(RBX, CPU_OFF_PC), RAX);
+        if (!k) miss_stored = (uint64_t)(uintptr_t)b.p;
+        if (k) {
+            x_setcc(&b, XCC_O, RAX);
+            x_lahf(&b);
+            x_mov_st(&b, 2, FLAGS, RAX);
+            miss_end = b.p;
+            x_mov_ld(&b, 8, RAX, xm(RBX, CPU_OFF_PC));
+        }
+        x_mov_rr(&b, 0, RDX, RAX);
+        x_alu_ri(&b, XAND, 0, RDX, (int32_t)((HAO_JIT_JC_SLOTS - 1) << 2));
+        x_mov_ld(&b, 8, RCX, xmi(R12, RDX, 2, 0));
+        x_alu_rm(&b, XCMP, 1, RAX, xm(RCX, 0));
+        to_probe[k] = x_jcc32(&b, XCC_NE);
+        x_jmp_m(&b, xm(RCX, 8));
+        while (xb_len(&b) & 15) x_int3(&b);
+    }
     size_t probe_at = xb_len(&b);
     probe_stub = b.p;
+    x_patch32(&b, to_probe[0], probe_at);
+    x_patch32(&b, to_probe[1], probe_at);
+    x_mov_st(&b, 8, xm(RBX, CPU_OFF_PC), RAX);
     x_mov_ld(&b, 8, RCX, xm(RBX, CPU_OFF_RT_JC));
     /* Only primary misses pay for the small victim cache. Like primary
      * slots, these point to retained records with immutable pc and code
@@ -7911,12 +9350,10 @@ static void build_stubs(void)
     x_mov_ri(&b, R8, (uint64_t)(uintptr_t)&table);
     x_mov_ld(&b, 8, R8, xm(R8, 0));
     x_mov_rr(&b, 1, R9, RAX);
-    x_shift_ri(&b, XSHR, 1, R9, 2);                              /* x = pc >> 2 */
-    x_mov_rr(&b, 1, R10, R9);
-    x_shift_ri(&b, XSHR, 1, R10, 10);
-    x_alu_rr(&b, XXOR, 1, R9, R10);
-    x_shift_ri(&b, XSHR, 1, R10, 10);
-    x_alu_rr(&b, XXOR, 1, R9, R10);                              /* x ^ x >> 10 ^ x >> 20 */
+    x_shift_ri(&b, XSHR, 1, R9, 2);                              /* thash */
+    x_mov_ri(&b, R10, THASH_MUL);
+    x_imul_rr(&b, 1, R9, R10);
+    x_shift_ri(&b, XSHR, 1, R9, 32);
     x_mov_ld(&b, 4, R10, xm(R8, (int32_t)offsetof(jtab, mask)));
     x_alu_rr(&b, XAND, 1, R9, R10);
     size_t loop = xb_len(&b);
@@ -7955,7 +9392,7 @@ static void build_stubs(void)
     x_alu_rm(&b, XSUB, 1, RDI, xm(RCX, 0));
     x_alu_ri(&b, XCMP, 1, RDI, (int32_t)HAO_TRAP_BYTES);
     size_t trap = x_jcc8(&b, XCC_B);
-    x_mov_rr(&b, 1, RDI, RBX);
+    x_lea(&b, 1, RDI, xm(RBX, 0));
     x_mov_ri(&b, RAX, (uint64_t)(uintptr_t)hao_native_from_code);
     x_call_r(&b, RAX);
     x_test_rr(&b, 0, RAX, RAX);
@@ -8015,7 +9452,7 @@ static void build_stubs(void)
     x_alu_rm(&b, XSUB, 1, RDI, xm(RCX, 0));
     x_alu_ri(&b, XCMP, 1, RDI, (int32_t)HAO_TRAP_BYTES);
     size_t ftrap = x_jcc8(&b, XCC_B);
-    x_mov_rr(&b, 1, RDI, RBX);
+    x_lea(&b, 1, RDI, xm(RBX, 0));
     x_mov_ri(&b, RAX, (uint64_t)(uintptr_t)hao_native_fused);
     x_call_r(&b, RAX);
     x_alu_ri(&b, XCMP, 0, RAX, 1);
@@ -8102,7 +9539,10 @@ static void jit_init_once(void)
     cache_code_mb = hao_opt.jit_cache_mb ? hao_opt.jit_cache_mb : CODE_MB_DEFAULT;
     if (cache_code_mb > CODE_MB_MAX) cache_code_mb = CODE_MB_MAX;   /* chained links are rel32 */
     size_t fixed = 4096 + THUNK_AREA + SIG_AREA + SCRATCH_SIZE;
-    size_t size = fixed + ((size_t)cache_code_mb << 20);
+    size_t main_size = fixed + ((size_t)cache_code_mb << 20);
+    size_t gen_size = (((size_t)cache_code_mb << 20) / 16 * 3 + 0xffff) & ~(size_t)0xffff;   /* LOCAL: 4 of 48 MB */
+    main_size = (main_size + 4095) & ~(size_t)4095;
+    size_t size = main_size + GEN_ARENAS * gen_size;
     errno = EPERM;
     /* One owned mapping: placement of ordinary anonymous data may be in an entirely
      * different VM range even when a hint points at free space beside MAP_JIT memory.
@@ -8124,6 +9564,11 @@ static void jit_init_once(void)
     thunk_tab = (uint64_t *)(void *)(cache + size);
     sig_tab = thunk_tab + THUNK_SLOTS;
     async_records = (uint8_t *)thunk_tab + THUNK_TAB;
+    cells = (cell *)(void *)(async_records + ASYNC_RECORDS);
+    seen = (uint8_t *)cells + CELLS;
+#ifdef HAO_PROFILE
+    seen_on = true;
+#endif
     /* Lower the data maximum before creating the code memory entry. This also
      * splits the VM entries at the code/data boundary without releasing ownership. */
     kern_return_t data_kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)thunk_tab,
@@ -8135,17 +9580,29 @@ static void jit_init_once(void)
         cache = NULL;
         thunk_tab = sig_tab = NULL;
         async_records = NULL;
+        cells = NULL;
         hao_use_jit = 0;
         __atomic_store_n(&jit_state, -1, __ATOMIC_RELEASE);
         return;
     }
     cache_ptr = cache;
-    cache_end = cache + size;
+    cache_end = cache + main_size;
+    cache_top = cache + size;
+    rment *gm = mmap(NULL, GEN_ARENAS * gen_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);   /* an entry per 16 bytes, as rmap */
+    gen_exits *gx = mmap(NULL, GEN_ARENAS * (gen_size / sizeof(rment)) * sizeof(gen_exits), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    for (int k = 0; k < GEN_ARENAS; k++) {
+        gen_arena *g = &gen_arenas[k];
+        g->lo = cache_end + (size_t)k * gen_size;
+        g->ptr = g->lo + 16;
+        g->hi = g->lo + gen_size;
+        g->map = gm == MAP_FAILED ? NULL : gm + (size_t)k * (gen_size / sizeof *gm);
+        g->exits = gx == MAP_FAILED ? NULL : gx + (size_t)k * (gen_size / sizeof *gm);
+    }
     table = jtab_new(TABLE_MIN_BITS);
     if (!table) { perror("hao: translation table"); abort(); }
-    rmap_cap = (uint32_t)(size / 16);
-    rmap = mmap(NULL, (size_t)rmap_cap * sizeof *rmap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (rmap == MAP_FAILED) rmap = NULL;   /* rmap_add warns once */
+    rmap_cap = (uint32_t)(main_size / 16);
+    rmap_all = mmap(NULL, (size_t)rmap_cap * sizeof *rmap_all, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (rmap_all == MAP_FAILED) rmap_all = NULL;   /* rmap_add warns once */
     jit_count_dispatch = hao_opt.stats && hao_opt.no_aot;
     build_stubs();
     {   /* the thunks' common tail */
@@ -8164,12 +9621,15 @@ static void jit_init_once(void)
         hao_diag_prefix(HAO_DIAG);
         fprintf(HAO_DIAG, "no W^X mapping for translated code (memory entry or protection refused); running interpreted, "
                 "native->guest calls take the fault path\n");
+        hao_note("runs many times slower: macOS allows no translated code (is this program's signature still valid?)");
         munmap(cache, arena_size);
         thunk_tab = sig_tab = NULL;
         async_records = NULL;
+        cells = NULL;
         thunk_area = thunk_ptr = thunk_end = thunk_gen = NULL;
         sig_area = sig_ptr = sig_end = sig_gen = NULL;
-        cache = cache_ptr = cache_end = NULL;
+        cache = cache_ptr = cache_end = cache_top = NULL;
+        memset(gen_arenas, 0, sizeof gen_arenas);
         hao_use_jit = 0;
         __atomic_store_n(&jit_state, -1, __ATOMIC_RELEASE);
         return;
@@ -8179,9 +9639,54 @@ static void jit_init_once(void)
 
 /* Returns true when the code cache exists. */
 static pthread_once_t jit_once = PTHREAD_ONCE_INIT;
+/* LOCAL ADDITION: HAO_JIT_MAP=PREFIX. Every 3 seconds the counters and, for each translated block, its address, the app's
+ * address and the library it came from go to PREFIX.PID (scripts/hot-code.py joins them with a `sample`). */
+static const char *jit_map_prefix;
+static void *jit_map_periodic(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        sleep(3);
+        char tmp[1100], name[1100];
+        snprintf(name, sizeof name, "%s.%d", jit_map_prefix, getpid());
+        snprintf(tmp, sizeof tmp, "%s.new", name);
+        FILE *f = fopen(tmp, "w");
+        if (!f) return NULL;
+        fprintf(f, "# blocks %llu insns %llu code_kb %llu links %llu wx_writes %llu table %u\n", (unsigned long long)st_blocks, (unsigned long long)st_insns,
+                (unsigned long long)(st_bytes >> 10), (unsigned long long)__atomic_load_n(&st_links, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&st_wx, __ATOMIC_RELAXED),
+                __atomic_load_n(&table_used, __ATOMIC_RELAXED));
+        for (int k = -1; k < GEN_ARENAS; k++) {   /* read without the lock: a line may be wrong while an arena is used again */
+            const rment *m = k < 0 ? rmap_all : gen_arenas[k].map;
+            uint32_t n = __atomic_load_n(k < 0 ? &rmap_n : &gen_arenas[k].n, __ATOMIC_ACQUIRE);
+            for (uint32_t i = 0; m && i < n; i++) {
+                hao_image *im = hao_image_for_code(m[i].pc);
+                fprintf(f, "%llx %llx %llx %s\n", (unsigned long long)m[i].code, (unsigned long long)(m[i].pc & ~1ull),
+                        im ? (unsigned long long)((m[i].pc & ~1ull) - im->base) : 0ull, im ? im->path : "?");
+            }
+        }
+        fclose(f);
+        rename(tmp, name);
+    }
+}
+#include "ahead.inc"
+#ifdef HAO_PROFILE
+#include "profile.inc"
+#endif
+static void jit_map_start(void)
+{
+#ifdef HAO_PROFILE
+    profile_start();
+#endif
+    pthread_t th;
+    if (hao_env_tier() == HAO_ENV_OPEN && (jit_map_prefix = getenv("HAO_JIT_MAP")) && *jit_map_prefix && pthread_create(&th, NULL, jit_map_periodic, NULL) == 0)
+        pthread_detach(th);
+}
+
 bool hao_jit_init(void)
 {
+    static pthread_once_t map_once = PTHREAD_ONCE_INIT;
     pthread_once(&jit_once, jit_init_once);
+    pthread_once(&map_once, jit_map_start);
     return __atomic_load_n(&jit_state, __ATOMIC_ACQUIRE) > 0;
 }
 
@@ -8215,6 +9720,9 @@ static void init_fcmp(hao_cpu *c)
 static int jit_helper(hao_cpu *c, uint64_t descriptor, uint64_t pc, unsigned declined)
 {
     c->host_scratch[HAO_SCRATCH_HELPER] = pc;
+#ifdef HAO_PROFILE
+    pf_count((uint32_t)descriptor, declined);
+#endif
     if (hao_opt.stats) {
         unsigned group = helper_group((uint32_t)descriptor), kind = !!declined;
         uint32_t empty = 0;
@@ -8233,6 +9741,7 @@ static int jit_helper(hao_cpu *c, uint64_t descriptor, uint64_t pc, unsigned dec
 static void *find_or_translate(uint64_t pc)
 {
     bool fresh = false;
+    ahead_wait_for(pc);
     hao_crit_enter();
     pthread_mutex_lock(&jit_lock);
     void *code = lookup(pc);
@@ -8251,6 +9760,70 @@ static void *find_or_translate(uint64_t pc)
         }
     }
     return code;
+}
+
+/* LOCAL: jit_lock held: drops the translations gen_mark knows in [lo, hi) */
+static void gen_drop(uint64_t lo, uint64_t hi)
+{
+    for (uint64_t page = lo >> 14; page <= (hi - 1) >> 14; page++) {
+        gen_page *g = *gen_page_at(gen_pages, page);
+        if (!g) continue;
+        for (uint64_t any = g->any; any; any &= any - 1) {
+            unsigned k = (unsigned)__builtin_ctzll(any);
+            uint64_t at = (page << 14) + ((uint64_t)k << 8);
+            if (at + 256 <= lo || at >= hi) continue;
+            for (uint64_t bits = g->bits[k]; bits; bits &= bits - 1) {
+                uint64_t bit = bits & -bits, pc = at + 4u * (unsigned)__builtin_ctzll(bits);
+                if (pc < lo || pc >= hi) continue;
+                /* jump caches may still name entries of a table since replaced: every table */
+                for (jtab *t = table; t; t = t->prev) {
+                    tentry *e = jtab_find(t, pc);
+                    if (e->pc == pc) __atomic_store_n(&e->code, dropped_stub, __ATOMIC_RELEASE);
+                }
+                PF(pf_dropped);
+                cell_drop(pc);
+                g->bits[k] &= ~bit;
+            }
+            if (!g->bits[k]) g->any &= ~(1ull << k);
+        }
+    }
+}
+
+/* LOCAL ADDITION: the guest changed the generated code in [lo, hi) or gave it up. `known`: the whole range was generated
+ * code before too, so gen_mark has seen every block in it. Without it the range may have held other code. */
+void hao_jit_drop(uint64_t lo, uint64_t hi, bool known)
+{
+    if (!__atomic_load_n(&table, __ATOMIC_ACQUIRE) || !dropped_stub) return;
+    lo = (lo & ~3ull) - 4u * (MAX_BLOCK_INSNS + 1);   /* a block that began before it and ran into it */
+    uint64_t n = (hi + 3 - lo) / 4;
+    hao_crit_enter();
+    pthread_mutex_lock(&jit_lock);
+    if (gen_pages) gen_drop(lo, hi);
+    if (known && !gen_pages_lost) {
+        pthread_mutex_unlock(&jit_lock);
+        hao_crit_leave();
+        return;
+    }
+    jtab *walk = table;
+    for (; walk && n <= walk->mask / 2; walk = walk->prev) { }   /* newest first, so largest first */
+    for (jtab *t = walk; t; t = t->prev)                         /* small for the range: read whole */
+        for (uint32_t k = 0; k <= t->mask; k++) {
+            uint64_t pc = t->e[k].pc;
+            if (pc >= lo && pc < hi) { __atomic_store_n(&t->e[k].code, dropped_stub, __ATOMIC_RELEASE); cell_drop(pc); }
+        }
+    if (table != walk)
+        for (uint64_t pc = lo; pc < hi; pc = (pc | 0xff) + 1) {  /* the first may start inside a piece */
+            if (!(had_block16k[had_block16k_bit(pc) >> 6] >> (had_block16k_bit(pc) & 63) & 1)) { pc |= 0x3fff; continue; }
+            if (!(had_block[had_block_bit(pc) >> 6] >> (had_block_bit(pc) & 63) & 1)) continue;
+            uint64_t end = (pc | 0xff) + 1;
+            for (uint64_t q = pc; q < end && q < hi; q += 4)
+                for (jtab *t = table; t != walk; t = t->prev) {
+                    tentry *e = jtab_find(t, q);
+                    if (e->pc == q) { __atomic_store_n(&e->code, dropped_stub, __ATOMIC_RELEASE); cell_drop(q); }
+                }
+        }
+    pthread_mutex_unlock(&jit_lock);
+    hao_crit_leave();
 }
 
 /* Translate the block at pc without running it (host tests): its code, or
@@ -8351,8 +9924,12 @@ hao_cpu *hao_jit_leaf_run(hao_thread *th, uint64_t pc, const uint64_t args[6])
  * translated guest code. Out of line: hao_jit_run_block's frame stays on the native stack while the
  * native calls translated code makes run (hao_native_from_code), at every guest -> native -> guest
  * level (tests/guest/deepcallback). */
+#define CHAIN_AFTER 32
 __attribute__((noinline)) static void chain_exit(hao_cpu *c, uint64_t site)
 {
+    bool cold = site & 1;
+    site &= ~1ull;
+    if (hao_gen_covers(c->pc, 1)) return;   /* LOCAL: no lasting reference to a block that may go away */
     void *next = lookup(c->pc);
     if (!next && hao_image_for_code(c->pc) && !hao_is_trap(c->pc) && (!__atomic_load_n(&cache_full, __ATOMIC_ACQUIRE) || mapped_count()))
         next = find_or_translate(c->pc);
@@ -8368,7 +9945,14 @@ __attribute__((noinline)) static void chain_exit(hao_cpu *c, uint64_t site)
     bool ok = (uintptr_t)next >= (uintptr_t)cache && (uintptr_t)next < (uintptr_t)cache_end &&
               !(site & 3) && site >= (uintptr_t)cache && site <= (uintptr_t)cache_end - 4;
     if (ok) {
-        int32_t rel = (int32_t)((intptr_t)next - (intptr_t)(site + 4));
+        /* LOCAL: only once it was taken CHAIN_AFTER times. The write costs as much as hundreds of trips through
+         * the dispatcher, and most exits of an app's start are taken once or twice. Counts are shared by hash and
+         * not exact: an exit is chained a little earlier or later, both are right. */
+        static uint8_t taken[1u << 16];
+        uint8_t *heat = &taken[((site >> 2) * 0x9E3779B97F4A7C15ull) >> 48], h = __atomic_load_n(heat, __ATOMIC_RELAXED);
+        if (h + 1 < CHAIN_AFTER) { __atomic_store_n(heat, h + 1, __ATOMIC_RELAXED); goto found; }
+        __atomic_store_n(heat, 0, __ATOMIC_RELAXED);
+        int32_t rel = (int32_t)((intptr_t)(cold ? next : image_warm(c->pc, next)) - (intptr_t)(site + 4));
         hao_wx_win win;
         hao_crit_enter();
         if (__atomic_load_n((int32_t *)(uintptr_t)site, __ATOMIC_ACQUIRE) != rel &&
@@ -8383,6 +9967,7 @@ __attribute__((noinline)) static void chain_exit(hao_cpu *c, uint64_t site)
         hao_crit_leave();
     } else if (next)
         __atomic_fetch_add(&st_link_skips, 1, __ATOMIC_RELAXED);
+found:
     if (next) {
         c->host_scratch[SCRATCH_NEXT_CODE] = 0;             /* a signal handler between the two stores finds no pair */
         c->host_scratch[SCRATCH_NEXT_PC] = c->pc;
@@ -8402,9 +9987,8 @@ int hao_jit_run_block(hao_thread *th)
          * probe stub does; a stale slot only costs the table probe. */
         uint64_t *slot = &th->jit_jc[(c->pc >> 2) & (HAO_JIT_JC_SLOTS - 1)];
         const tentry *e = (const tentry *)(uintptr_t)__atomic_load_n(slot, __ATOMIC_RELAXED);
-        if (e && __atomic_load_n(&e->pc, __ATOMIC_ACQUIRE) == c->pc) code = __atomic_load_n(&e->code, __ATOMIC_ACQUIRE);
-        else if ((e = lookup_entry(c->pc))) {
-            code = __atomic_load_n(&e->code, __ATOMIC_ACQUIRE);
+        if (e && __atomic_load_n(&e->pc, __ATOMIC_ACQUIRE) == c->pc) code = entry_code(e);
+        if (!code && (e = lookup_entry(c->pc)) && (code = entry_code(e))) {
             if (__atomic_load_n(&th->jit_jc[0], __ATOMIC_RELAXED) && c->rt_jc == (uint64_t)(uintptr_t)th->jit_jc) {
                 const tentry *old = (const tentry *)(uintptr_t)__atomic_load_n(slot, __ATOMIC_RELAXED);
                 unsigned victim = (unsigned)((old->pc >> 2) ^ (old->pc >> 13)) & (HAO_JIT_JC_VICTIMS - 1);
@@ -8463,7 +10047,7 @@ void hao_jit_stats(void)
     fprintf(stderr, "hao-jit: aot_blocks=%llu aot_rejected=%llu jit_blocks=%llu guest_insns=%llu native=%llu helper=%llu (%.1f%% native) links=%llu code=%lluKB"
             " sites=%llu sites_unaligned=%llu link_skips=%llu table=%u/%u table_kb=%llu maps_kb=%llu map_grows=%u fused=%llu"
             " flag_exits=%llu flag_exits_unsaved=%llu helper_calls=%llu aot_lazy_blobs=%llu aot_lazy_kb=%llu aot_lazy_bursts=%llu mapped_full=%llu mapped_lookups=%llu wx_writes=%llu wx_frozen=%d mapped_locates=%llu"
-            " regcache_hits=%llu regcache_fills=%llu regcache_copies=%llu import_calls=%llu cached_tests=%llu closure_values=%llu closure_entries=%llu\n",
+            " regcache_hits=%llu regcache_fills=%llu regcache_copies=%llu import_calls=%llu cached_tests=%llu closure_values=%llu closure_entries=%llu ahead_blocks=%llu\n",
             (unsigned long long)st_aot_blocks, (unsigned long long)st_aot_rejected, (unsigned long long)st_blocks, (unsigned long long)st_insns, (unsigned long long)st_native,
             (unsigned long long)st_helper, st_native + st_helper ? 100.0 * st_native / (st_native + st_helper) : 0,
             (unsigned long long)st_links, (unsigned long long)(st_bytes >> 10), (unsigned long long)st_sites,
@@ -8477,7 +10061,7 @@ void hao_jit_stats(void)
             (unsigned long long)__atomic_load_n(&st_mapped_locates, __ATOMIC_RELAXED), (unsigned long long)st_rc_hits,
             (unsigned long long)st_rc_fills, (unsigned long long)st_rc_copies, (unsigned long long)st_fused_calls,
             (unsigned long long)st_cached_tests, (unsigned long long)st_closure_values,
-            (unsigned long long)__atomic_load_n(&st_closure_entries, __ATOMIC_RELAXED));
+            (unsigned long long)__atomic_load_n(&st_closure_entries, __ATOMIC_RELAXED), (unsigned long long)st_ahead_blocks);
     uint64_t counts[HG_COUNT][2];
     for (unsigned g = 0; g < HG_COUNT; g++)
         for (unsigned k = 0; k < 2; k++)
@@ -8555,7 +10139,7 @@ int hao_jit_exec_code(hao_cpu *c, const uint32_t *code, int n, uint64_t base)
         if (pc != es->last_pc || m != es->last_m || base != es->last_base || n != es->last_n ||
             n > 2 * MAX_BLOCK_INSNS || memcmp(es->last_code, code, 4u * (unsigned)n)) {
             tctx t;
-            memset(&t, 0, sizeof t);
+            memset(&t, 0, TCTX_CLEAR);
             t.cpu = jit_cpu;
             t.win = code;
             t.win_base = base;
@@ -8652,7 +10236,7 @@ static uint64_t extra_thunk(uint64_t guest, uint64_t signature, bool typed)
     memcpy(w + 21, &jump, sizeof jump);
     memset(w + 25, 0xcc, 7);
     hao_wx_end(&win, 32);
-    block_commit(entry, 32);
+    block_commit(&cache_ptr, cache_end, entry, 32);
     pthread_mutex_unlock(&jit_lock);
     record[1] = guest;
     if (typed) record[2] = signature;
@@ -8670,7 +10254,15 @@ void hao_jit_fork_child(void)
     thunk_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     pw_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     closure_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    ahead_fork_child();
     wx_fork_child();
+}
+
+/* A callback before fork_child ran: freeze executable memory now (interpreted from here on).
+ * fork_child repeats this later, which changes nothing more. */
+void hao_jit_callback_fork_check(void)
+{
+    if (__builtin_expect(wx_early_child(), 0)) hao_jit_fork_child();
 }
 
 static void full_once(int *flag, const char *what)
@@ -8722,7 +10314,7 @@ uint64_t hao_swift_thunk_for(uint64_t guest)
 /* Is `a` inside the code cache (translated code, thunks, stubs)? */
 bool hao_in_code_cache(uint64_t a)
 {
-    return cache && a >= (uint64_t)(uintptr_t)cache && a < (uint64_t)(uintptr_t)cache_end;
+    return cache && a >= (uint64_t)(uintptr_t)cache && a < (uint64_t)(uintptr_t)cache_top;
 }
 
 uint64_t hao_thunk_target(uint64_t a)
@@ -8815,7 +10407,8 @@ uint64_t hao_sig_thunk_target(uint64_t a)
  * to it is found by the inline table probe instead of a dispatcher exit. */
 void hao_jit_alias(uint64_t entry, uint64_t guest)
 {
-    if (!hao_use_jit || !table || lookup(entry) || !hao_image_for_code(guest)) return;
+    const hao_image *im = hao_use_jit && table && !lookup(entry) ? hao_image_for_code(guest) : NULL;
+    if (!im || im->generated) return;   /* an alias would outlive a dropped translation */
     hao_crit_enter();
     pthread_mutex_lock(&jit_lock);
     if (!lookup(entry)) {

@@ -19,6 +19,8 @@ bool hao_swift_value_native(struct hao_thread *, uint64_t pc);
 void hao_swift_witness_setup(void);
 bool hao_swift_witness_native(struct hao_thread *, uint64_t pc);
 extern uint64_t hao_swift_witness_lo, hao_swift_witness_hi;
+/* LOCAL ADDITION: libhao's own getEnumTagSinglePayload; calls of it are watched too, though outside that range */
+unsigned __attribute__((swiftcall)) hao_swift_tolerant_tag(const void *value, unsigned empties, const void *type);
 /* The first guest call of the native function at PC (no exported name): if
  * it is a frozen native struct's value witness called through that struct's
  * metadata, its calls convert like those above. */
