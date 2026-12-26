@@ -34,6 +34,7 @@
 | `ahead.sh`, `ahead.py`, `crowd.c` | lists of blocks translated ahead: used, damaged, and what marking them costs threads |
 | `callbacks.py`, `pointers.m`, `no_table.c` | methods, blocks and functions handed to macOS; a library without a list of its functions |
 | `sysimage.c` | addresses and names in macOS's libraries as `dladdr` and `dlsym` give them |
+| `lockdown.c` | a tool that the app locks in with `sandbox-exec`: it runs, and may read and write nothing more |
 | `damaged.c` | a signed library with one changed bit is refused |
 | `date_components.swift` | Swift functions with more than 16 stack arguments: dates, compared with an Intel build |
 

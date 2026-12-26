@@ -70,6 +70,7 @@ translated answer is not, the fault is in `jit*.c` or `x86_emit.c`.
 - Python of an app writes cache files into it and breaks its file list: `-B`, or a copy.
 - Sign outside folders that iCloud syncs (or in one ending in `.nosync`).
 - In Apple's ARM assembler `;` starts a comment.
+- Use `hao_realpath`, not `realpath`: locked-in tools may not look at the folders above them.
 
 ## Map of the code
 

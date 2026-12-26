@@ -2,6 +2,7 @@
  * API names, metadata interpretation and receiver rules live in the provider.
  * Opt-in until release packaging supplies an accepted provider artifact.
  */
+#include "hao/path.h"
 #include "hao/runtime.h"
 #include "hao/async_contract.h"
 #include "hao/opts.h"
@@ -53,7 +54,7 @@ static int packaged_provider(char *path,size_t length,struct stat *identity)
     Dl_info info;
     char runtime[PATH_MAX],why[512];
     if (!dladdr((const void *)packaged_provider,&info) || !info.dli_fname ||
-        !realpath(info.dli_fname,runtime)) invalid("cannot locate runtime package");
+        !hao_realpath(info.dli_fname,runtime)) invalid("cannot locate runtime package");
     char *slash=strrchr(runtime,'/');
     if (!slash) invalid("runtime package is not absolute");
     *slash=0;

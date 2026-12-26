@@ -2,6 +2,7 @@
  * hao — parse the switch snapshot (hao/opts.h). Pure: no runtime globals,
  * so tests/aot/opts_test.c links it from libhaocore.a.
  */
+#include "hao/path.h"
 #include <limits.h>
 #include <dlfcn.h>
 #include "hao/opts.h"
@@ -199,7 +200,7 @@ void hao_opts_parse(hao_opts_t *o, char **envp, const char *flags, const char *b
         if (dladdr((void *)(uintptr_t)&env_get, &di) && di.dli_fname && (slash = strrchr(di.dli_fname, '/')) &&
             snprintf(at, sizeof at, "%.*s/guest-root", (int)(slash - di.dli_fname), di.dli_fname) < (int)sizeof at) {
             char real[PATH_MAX];
-            if (realpath(at, real)) snprintf(o->guest_root, sizeof o->guest_root, "%s", real);
+            if (hao_realpath(at, real)) snprintf(o->guest_root, sizeof o->guest_root, "%s", real);
         }
     }
     if ((v = env_get(o, envp, "HAO_IF_DIR", tier))) snprintf(o->if_dir, sizeof o->if_dir, "%s", v);

@@ -99,6 +99,10 @@ Programs with a quarantine mark or an invalid signature are refused. The origina
 Apple's shells refuse ARM-only programs. A converted app that starts `bash`, `zsh`, `dash`, `env`, `nice` or `nohup` gets a copy of it, signed on this Mac, with
 `libhao_shell.dylib` loaded. That library swaps an ARM-only program for its prepared copy at every exec. Apple's own files are not touched.
 
+### Tools locked in by the app's own rules (`arm_program.h`, `arm_sandbox`, 4.0.1)
+An app that starts `/usr/bin/sandbox-exec -p RULES PROGRAM` gets lines added after its own rules: `file-read*` for the `HaoRuntime` folder of the app (or of the prepared copy), `guest-root` and `guest-cache`. In these rules the
+last match counts, so this also holds where the app denied the whole Library folder. The real paths are used, quoted; if one does not fit, the rules stay as they were. The lock is not opened for anything the app or its user owns.
+
 ### Start setting and file list of the converted app (`converter/launch-info.py`, `converter/seal.py`, 2.2 and 2.4)
 
 `launch-info.py` puts the translator's switch into `LSEnvironment`, so that the process does not restart itself. `seal.py` renews

@@ -193,6 +193,9 @@ Tried and dropped
 - Go: a function pointer in data is also an identity. Go starts threads with all signals blocked, so nothing may depend on a fault there.
 - Signals can arrive in the middle of a translated instruction. A handler that moves the program must wait for the next boundary.
 
+- **An app's lock can shut out the translator.** Rules for `sandbox-exec` name the folders a tool needs on an ARM Mac. The crash report says it plainly ("file system sandbox blocked open()"), while the app only says that
+  its tool failed. Let a real session of the app's agent run its tools before calling an app done; opening the app does not show it.
+- `realpath` and `getcwd` fail in a process that may only see its own folder, although the file can be opened. Use `hao_realpath`. A tool that starts is not a tool that works: the libraries it loads later were the second fault.
 - **Refused without a question:** look for "Failed to get code requirements" in `tccd`'s log. macOS could not name the app, so it never asked
   (all converted apps before 2.5). `tests/named.c` shows the name. A permission switched on by hand hid this for a while.
 - **Do not trust an app's error text.** One shows "The file cannot be found, make sure you haven't moved it" for every "Operation not permitted" and

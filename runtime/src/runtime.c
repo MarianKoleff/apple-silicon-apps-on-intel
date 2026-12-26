@@ -10,6 +10,7 @@
  * non-executable page; the fault handler redirects it to
  * hao_callback_entry, which runs the guest function on this thread.
  */
+#include "hao/path.h"
 #include <malloc/malloc.h>
 #include "hao/macho.h"
 #include "hao/defs.h"
@@ -5028,7 +5029,7 @@ bool hao_guest_framework_loaded(const char *path)
     /* NSBundle keeps its bundle URL when an already loaded executable is
      * moved or unlinked. Compare the directory recorded at publication. */
     char canonical[PATH_MAX];
-    const char *directory = realpath(path, canonical);
+    const char *directory = hao_realpath(path, canonical);
     if (!directory) directory = path;
     size_t length = strlen(directory);
     bool loaded = false;
@@ -5103,7 +5104,7 @@ static hao_image *load_guest_file(hao_image *loader, const char *cand, bool os)
      * is intentionally limited to Apple's developer PrivateFrameworks tree;
      * callers without the environment switch keep the ordinary loader path. */
     if (guest_private_framework_overlay_path(cand, path, sizeof path)) {
-        if (realpath(path, rp)) {
+        if (hao_realpath(path, rp)) {
             if (hao_verbose) fprintf(stderr, "hao: selected private guest framework overlay %s\n", rp);
             return load_guest_canonical(loader, rp);
         }
@@ -5117,7 +5118,7 @@ static hao_image *load_guest_file(hao_image *loader, const char *cand, bool os)
         snprintf(path, sizeof path, "%s%s", root, cand);
     else
         snprintf(path, sizeof path, "%s", cand);
-    if (access(path, R_OK) != 0 || !realpath(path, rp)) {
+    if (access(path, R_OK) != 0 || !hao_realpath(path, rp)) {
         /* no file: an OS library that exists only in the arm64e shared cache */
         if (os && cand[0] == '/' && hao_dsc_has(cand)) return load_cache_image(loader, cand);
         snprintf(last_load_err, sizeof last_load_err, "%s", errno == ENOENT ? "no such file" : strerror(errno));
@@ -5133,7 +5134,7 @@ hao_image *hao_load_guest_library(const char *path, char *err, size_t n)
     char rp[PATH_MAX];
     const char *original = hao_companion_original(path);
     if (!original) {
-        if (!realpath(path, rp)) { snprintf(err, n, "%s: %s", path, strerror(errno)); return NULL; }
+        if (!hao_realpath(path, rp)) { snprintf(err, n, "%s: %s", path, strerror(errno)); return NULL; }
         original = hao_companion_original(rp);
     }
     lock_loads();
@@ -5220,7 +5221,7 @@ static hao_image *guest_cxx_library(hao_image *loader, const char *cand, bool os
     /* the file native dlopen would open (under HAO_GUEST_ROOT an OS path names another file: native, as before) */
     if (hao_opt.native_libcxx || !strcmp(cand, LIBCXX) || (os && *hao_opt.guest_root)) return NULL;
     char rp[PATH_MAX], why[400];
-    if (access(cand, R_OK) != 0 || !realpath(cand, rp)) return NULL;   /* a cache library: native, as before */
+    if (access(cand, R_OK) != 0 || !hao_realpath(cand, rp)) return NULL;   /* a cache library: native, as before */
     if (glib_known(rp)) return glib_find(rp);
     if (native_library_loaded(rp)) return NULL;
     if (!hao_macho_guest_cxx_eligible(rp, why, sizeof why)) {
@@ -5253,7 +5254,7 @@ static bool os_library_path(const char *real)
 enum library_location { LIBRARY_MISSING, LIBRARY_OS, LIBRARY_APP };
 static enum library_location library_location(const char *path, char real[PATH_MAX])
 {
-    if (realpath(path, real)) return os_library_path(real) ? LIBRARY_OS : LIBRARY_APP;
+    if (hao_realpath(path, real)) return os_library_path(real) ? LIBRARY_OS : LIBRARY_APP;
     return LIBRARY_MISSING;
 }
 static bool guest_app_library(const char *path)
@@ -5508,7 +5509,7 @@ static void nullmoth_queue_miss(const char *candidate)
 {
     const char *queue = getenv("HAO_NULLMOTH_MISS_QUEUE");
     char source[PATH_MAX], line[PATH_MAX + 2];
-    if (!queue || !*queue || !candidate || !realpath(candidate, source) ||
+    if (!queue || !*queue || !candidate || !hao_realpath(candidate, source) ||
         strchr(source, '\n') || strchr(source, '\r')) return;
     /* Avoid hashing a potentially large dylib on Xcode's load thread. The
      * worker canonicalizes, allow-lists, and hashes it before translation. */
@@ -5542,7 +5543,7 @@ static bool nullmoth_provider_path(const char *candidate, char *out, size_t outn
         root = fallback;
     }
     char canonical[PATH_MAX], source[PATH_MAX], guest_candidate[PATH_MAX], digest[65];
-    if (!realpath(root, canonical)) {
+    if (!hao_realpath(root, canonical)) {
         if (why && whyn) snprintf(why, whyn, "provider cache root is unavailable");
         return false;
     }
@@ -5559,10 +5560,10 @@ static bool nullmoth_provider_path(const char *candidate, char *out, size_t outn
     bool source_found = false;
     if (hao_opt.guest_root[0] && candidate[0] == '/') {
         int n = snprintf(guest_candidate, sizeof guest_candidate, "%s%s", hao_opt.guest_root, candidate);
-        if (n > 0 && (size_t)n < sizeof guest_candidate && realpath(guest_candidate, source))
+        if (n > 0 && (size_t)n < sizeof guest_candidate && hao_realpath(guest_candidate, source))
             source_found = true;
     }
-    if (!source_found && !realpath(candidate, source)) {
+    if (!source_found && !hao_realpath(candidate, source)) {
         if (why && whyn) snprintf(why, whyn, "guest-root and host source paths are unavailable");
         return false;
     }
@@ -5754,7 +5755,7 @@ static bool try_candidate(const char *cand, bool os, void *c)
      * the exact /Library/Developer/PrivateFrameworks namespace. */
     char guest_overlay[PATH_MAX], guest_overlay_real[PATH_MAX];
     if (guest_private_framework_overlay_path(cand, guest_overlay, sizeof guest_overlay) &&
-        realpath(guest_overlay, guest_overlay_real)) {
+        hao_realpath(guest_overlay, guest_overlay_real)) {
         last_load_err[0] = 0;
         x->guest = load_guest_canonical(x->loader, guest_overlay_real);
         if (x->guest) {
@@ -5770,7 +5771,7 @@ static bool try_candidate(const char *cand, bool os, void *c)
     if (hao_companions_active()) {
         char real[PATH_MAX];
         const char *original = hao_companion_original(cand);
-        if (!original && realpath(cand, real)) original = hao_companion_original(real);
+        if (!original && hao_realpath(cand, real)) original = hao_companion_original(real);
         if (original) {
             const char *prefer_provider = getenv("HAO_NULLMOTH_PREFER_PROVIDER");
             if (prefer_provider && !strcmp(prefer_provider, "1")) {
@@ -5791,7 +5792,7 @@ static bool try_candidate(const char *cand, bool os, void *c)
     }
     uint64_t before = companion_failures;
     char owned_path[PATH_MAX];
-    if (hao_app_domain_root[0] && realpath(cand, owned_path) && selected_arm_path(owned_path)) {
+    if (hao_app_domain_root[0] && hao_realpath(cand, owned_path) && selected_arm_path(owned_path)) {
         if (native_library_loaded(owned_path))
             snprintf(last_load_err, sizeof last_load_err, "selected app library is already native: %s", owned_path);
         else
@@ -5829,7 +5830,7 @@ static bool try_candidate(const char *cand, bool os, void *c)
     native_load_scope scope = {.previous=native_load, .owner=x->loader, .ordinal=x->ordinal, .fd=-1};
     char native_path[PATH_MAX];
     if (x->loader && (x->loader->binding || x->loader->checking_dependencies) &&
-        x->ordinal > 0 && realpath(cand, native_path)) {
+        x->ordinal > 0 && hao_realpath(cand, native_path)) {
         scope.fd = open(native_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY);
         scope.path = native_path;
         native_load = &scope;
@@ -5917,7 +5918,7 @@ static bool companion_candidate(hao_image *loader, const char *name, const char 
     struct first_file first = {candidate, sizeof candidate, false};
     const char *refused;
     for_each_candidate(loader, name, first_file, &first, &refused);
-    if (first.found && realpath(candidate, real) && !strcmp(real, original)) return true;
+    if (first.found && hao_realpath(candidate, real) && !strcmp(real, original)) return true;
     if (why && n) snprintf(why, n, "framework lookup differs from declared original%s%s", refused ? ": " : "", refused ? refused : "");
     return false;
 }
@@ -5945,7 +5946,7 @@ void hao_prepare_companion_dependencies(hao_image *img)
             struct first_file first = {candidate, sizeof candidate, false};
             const char *refused;
             for_each_candidate(img, name, first_file, &first, &refused);
-            if (first.found && realpath(candidate, real)) original = hao_companion_original(real);
+            if (first.found && hao_realpath(candidate, real)) original = hao_companion_original(real);
         }
         if (!original) continue;
         img->dep_handle[k] = open_companion(img, name, original, &img->dep_image[k], NULL, 0);
@@ -6635,7 +6636,7 @@ static bool app_bundle_request(const char *path, const void *ra)
          strcmp(caller.dli_fname, "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"))) return false;
     char real[PATH_MAX];
     size_t prefix = (size_t)(end - hao_guest_image_path);
-    return realpath(path, real) && !strncmp(hao_guest_image_path, real, prefix) &&
+    return hao_realpath(path, real) && !strncmp(hao_guest_image_path, real, prefix) &&
            !strstr(real + prefix, ".app/Contents/");
 }
 /* Choose a guest-owned app image before asking dyld to load a native slice.
@@ -6654,7 +6655,7 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
     bool app_request = path && (caller || app_bundle_request(path, ra));
     char resolved[PATH_MAX];
     const char *original = app_request ? hao_companion_original(path) : NULL;
-    if (!original && app_request && hao_companions_active() && realpath(path, resolved))
+    if (!original && app_request && hao_companions_active() && hao_realpath(path, resolved))
         original = hao_companion_original(resolved);
     if (original) {
         lock_loads();
@@ -6689,7 +6690,7 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
                 return NULL;
             }
         }
-        if (realpath(path, resolved) && !native_library_loaded(resolved)) {
+        if (hao_realpath(path, resolved) && !native_library_loaded(resolved)) {
             void *h = bundle_open(resolved, flags, true, true, true, caller, why, n);
             if (hao_verbose) fprintf(stderr, "hao: ARM selection dlopen %s %s\n", resolved, h ? "loaded" : "refused");
             if (h) return h;
@@ -6716,7 +6717,7 @@ static void *bundle_open_impl(const char *path, int flags, bool dylib, bool app,
         if (hao_verbose) fprintf(stderr, "hao: selected private guest framework overlay for dlopen %s\n", overlay);
         path = overlay;
     }
-    const char *real = pinned ? path : realpath(path, resolved);
+    const char *real = pinned ? path : hao_realpath(path, resolved);
     if (!real) return NULL;
     lock_loads();
     hao_image *im = glib_find(real);
@@ -6855,7 +6856,7 @@ static const void *native_bundle_principal(const char *path)
 {
     if (!path || path[0] != '/') return NULL;
     char canonical[PATH_MAX];
-    const char *name = realpath(path, canonical);
+    const char *name = hao_realpath(path, canonical);
     if (!name) name = path;
     /* Foundation can hold its own locks here. Published images and their
      * paths remain allocated: no loader lock or class realization needed. */

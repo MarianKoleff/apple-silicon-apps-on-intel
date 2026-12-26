@@ -2,6 +2,7 @@
  * hao — run an arm64/arm64e Mach-O on x86_64 with native x86_64 libraries.
  *   hao [-v] [--interp] PROGRAM [ARGS...]
  */
+#include "hao/path.h"
 #include "../include/hao/app_move.h"   /* LOCAL ADDITION */
 #include "hao/runtime.h"
 #include "hao/defs.h"
@@ -244,7 +245,7 @@ static int self_path(char *out, size_t n)
     char raw[1100];
     uint32_t sz = sizeof raw;
     if (_NSGetExecutablePath(raw, &sz) != 0) return -1;
-    if (!realpath(raw, out)) snprintf(out, n, "%s", raw);
+    if (!hao_realpath(raw, out)) snprintf(out, n, "%s", raw);
     return 0;
 }
 
@@ -370,7 +371,7 @@ static bool aot_dir_ok(const char *dir, char *canon)
 {
     char w[512];
     bool test = hao_opt.aot_list_dir[0] != 0;
-    if (!realpath(dir, canon)) snprintf(w, sizeof w, "%s: %s", dir, strerror(errno));
+    if (!hao_realpath(dir, canon)) snprintf(w, sizeof w, "%s: %s", dir, strerror(errno));
     else if (hao_aot_dir_ok(canon, test ? HAO_AOT_EXPLICIT : HAO_AOT_SYS, geteuid(), w, sizeof w)) return true;
     fprintf(stderr, "hao-aot: %s: not used\n", w);
     return false;
@@ -559,7 +560,7 @@ static void aot_apps(aot_paths *out, unsigned *apps, int *missing, bool *unread)
     bool test = hao_opt.aot_list_dir[0] != 0;
     const char *dir = test ? hao_opt.aot_list_dir : AOT_APPS_DIR;
     char canon[PATH_MAX], lpath[PATH_MAX + 16], w[512];
-    if (!realpath(dir, canon)) return;
+    if (!hao_realpath(dir, canon)) return;
     snprintf(lpath, sizeof lpath, "%s/aot-apps", canon);
     struct stat st;
     if (lstat(lpath, &st) != 0) return;
@@ -821,7 +822,7 @@ static int aot_main(int argc, char **argv)
         for (; k < argc; k++) {
             struct stat st;
             char real[PATH_MAX];
-            if (!realpath(argv[k], real) || lstat(real, &st) != 0) { fprintf(stderr, "hao-aot: %s: not found\n", argv[k]); aot_paths_free(&set); return 1; }
+            if (!hao_realpath(argv[k], real) || lstat(real, &st) != 0) { fprintf(stderr, "hao-aot: %s: not found\n", argv[k]); aot_paths_free(&set); return 1; }
             long n = S_ISDIR(st.st_mode) ? aot_expand(real, &set) : (aot_paths_add(&set, real) ? 1 : -1);
             if (n < 0) { fprintf(stderr, "hao-aot: %s: cannot be read\n", argv[k]); aot_paths_free(&set); return 1; }
             if (S_ISDIR(st.st_mode)) fprintf(stderr, "hao-aot: %s: %ld programs\n", real, n);
@@ -850,7 +851,7 @@ static const char *cli_app_domain(int fd, const char *path, char root[1024])
 {
     struct stat st;
     char canonical[PATH_MAX];
-    if (fstat(fd, &st) || !realpath(path, canonical) || !names_vnode(canonical, st.st_dev, st.st_ino))
+    if (fstat(fd, &st) || !hao_realpath(path, canonical) || !names_vnode(canonical, st.st_dev, st.st_ino))
         return "cannot identify untouched app executable";
     if (!(st.st_mode & 0111) || access(canonical, X_OK)) return "untouched app file is not executable";
     const char *end = strstr(canonical, ".app/Contents/");
@@ -860,7 +861,7 @@ static const char *cli_app_domain(int fd, const char *path, char root[1024])
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *name = _dyld_get_image_name(i);
         char real[PATH_MAX];
-        if (name && realpath(name, real) && !strncmp(real, canonical, len) && real[len] == '/')
+        if (name && hao_realpath(name, real) && !strncmp(real, canonical, len) && real[len] == '/')
             return "untouched ARM app already contains a native mapped library";
     }
     memcpy(root, canonical, len);
@@ -1176,7 +1177,7 @@ static void electron_jitless(int *argc, char ***argv, char **envp)
         /* the app's own main program (beside the runtime folder), however it was started; not its other tools */
         char exe[PATH_MAX], real[PATH_MAX], dir[PATH_MAX];
         uint32_t n = sizeof exe;
-        if (_NSGetExecutablePath(exe, &n) || !realpath(exe, real) || !realpath(mark, dir)) return;
+        if (_NSGetExecutablePath(exe, &n) || !hao_realpath(exe, real) || !hao_realpath(mark, dir)) return;
         for (int k = 0; k < 2; k++) { char *c = strrchr(dir, '/'); if (!c) return; *c = 0; }
         char *c = strrchr(real, '/');
         if (!c) return;
@@ -1265,7 +1266,7 @@ int hao_self_main(int argc, char **argv, char **envp, char **apple)
         if (!segment || segment->initprot != VM_PROT_READ || segment->maxprot != VM_PROT_READ)
             return refuse(exe, "mapped main must be read-only and non-executable");
         const char *actual = vpath[0] ? vpath : exe;
-        if (!realpath(actual, canonical) || !names_vnode(canonical, dev, ino))
+        if (!hao_realpath(actual, canonical) || !names_vnode(canonical, dev, ino))
             return refuse(exe, "cannot identify the mapped main executable");
         sl = hao_slice_mapped_main(bytes, size, dev, ino, w, sizeof w);
     } else {
@@ -1288,7 +1289,7 @@ int hao_self_main(int argc, char **argv, char **envp, char **apple)
     if (domain) {
         const char *why = NULL;
         if (!bytes && fcntl(fd, F_GETPATH, canonical) < 0 &&
-            (!realpath(vpath[0] ? vpath : exe, canonical) || !names_vnode(canonical, dev, ino)))
+            (!hao_realpath(vpath[0] ? vpath : exe, canonical) || !names_vnode(canonical, dev, ino)))
             why = "cannot identify selected app executable";
         if (!why) {
             const char *end = strstr(canonical, ".app/Contents/");
@@ -1304,7 +1305,7 @@ int hao_self_main(int argc, char **argv, char **envp, char **apple)
                     if (_dyld_get_image_header(i) == (const struct mach_header *)mh) continue;
                     const char *name = _dyld_get_image_name(i);
                     char real[PATH_MAX];
-                    if (name && realpath(name, real) && !strncmp(real, canonical, len) && real[len] == '/') {
+                    if (name && hao_realpath(name, real) && !strncmp(real, canonical, len) && real[len] == '/') {
                         why = "selected ARM app already contains a native mapped library";
                         break;
                     }
@@ -1414,7 +1415,7 @@ static int run_guest(const char *path, int fd, hao_slice *mapped, const char *ma
     if (mapped_path) snprintf(real, sizeof real, "%s", mapped_path);
     else if (fcntl(fd, F_GETPATH, real) != 0) {
         struct stat st;
-        if (fstat(fd, &st) || !realpath(path, real) || !names_vnode(real, st.st_dev, st.st_ino)) {
+        if (fstat(fd, &st) || !hao_realpath(path, real) || !names_vnode(real, st.st_dev, st.st_ino)) {
             close(fd);
             return refuse(path, "cannot identify the opened main executable");
         }

@@ -47,6 +47,7 @@ Swift/AppKit app with FFmpeg, and a very large SwiftUI app, all on one Mac (iMac
 | No menu bar icon, `mismatched pid version` in the log | the translator restarted the process to set a switch | 2.2 |
 | A helper stays blocked although the permission is on | the app's file list named the unconverted helper | 2.4 |
 | macOS never asks for a permission | two signers in one file: macOS could not say whose app it is | 2.5 |
+| A tool the app starts ends at once: `Library not loaded: ... libhao.dylib`, "blocked by sandbox" | the app locks it in with rules of its own (`sandbox-exec -p`) | 4.0.1 |
 | A sandboxed app may do less than before | its maker's sandbox exceptions were dropped | 2.4.3 |
 | Video encoding with a quality fails | encoders of an Intel Mac take a data rate | 2.5 |
 
@@ -62,7 +63,8 @@ Repair for the last one, if it ever shows again: give the file a new entry with 
 ## Limits
 
 - An ARM-only tool started by one of Apple's or another maker's Intel programs fails, unless that program is a shell, `env`, `nice` or `nohup` (from 2.3).
-  Examples: `xargs`, `make`, `sandbox-exec`, an Intel Python; also `system()` and `popen()` inside the app.
+  Examples: `xargs`, `make`, an Intel Python; also `system()` and `popen()` inside the app.
+- Tools locked in with rules from a file or by name (`sandbox-exec -f`, `-n`) are not helped yet, only with rules given as text (`-p`). Inside such a lock an ARM-only tool must be started directly, not by another tool.
 - Converted apps cannot replace themselves by a new version; it has ARM code only. The new version is saved in Downloads instead (HOW-IT-WORKS, "Updates of converted apps").
   Tried in real apps with Squirrel.Mac, Sparkle and Google's own installer, and with small apps for Tauri. An app whose Sparkle feed is only set in code cannot be served.
 - Converted copies are signed locally. What is tied to the developer's signature (iCloud, push messages, passkeys, shared keychain items) can be missing.

@@ -1,6 +1,6 @@
 # Continue here
 
-State of 26 December 2026, version 4.0. How to work on this, the rules and the map of the code: [../CLAUDE.md](../CLAUDE.md).
+State of 26 December 2026, version 4.0.1. How to work on this, the rules and the map of the code: [../CLAUDE.md](../CLAUDE.md).
 
 ## What is where
 

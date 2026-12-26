@@ -12,10 +12,15 @@
  * Application Support/Intel-Hao-Xcode27/shells, and those are started instead, with libhao_shell.dylib, whose exec
  * calls come here too. The variable that loads it is gone before the shell's main program runs.
  *
+ * sandbox-exec: an app may lock its tools in with rules of its own ("deny everything but ..."). They cannot know of this
+ * translator, so macOS refused it to the tool, which ended at once. arm_sandbox adds the right to read the translator and
+ * Apple's ARM libraries, nothing else, and nothing to write. Only for rules given as text (-p).
+ *
  * Used by process_identity.c (libhao_identity) and shell_exec.c (libhao_shell). No malloc: a forked child may be here.
  * What cannot be prepared is started as given (the exec then fails as before).
  */
 #pragma once
+#include "hao/path.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -40,8 +45,8 @@
 
 typedef struct {
     char out[PATH_MAX], line[PATH_MAX], insert[PATH_MAX + 32];
-    void *argv_map, *env_map;
-    size_t argv_len, env_len;
+    void *argv_map, *env_map, *rules_map;
+    size_t argv_len, env_len, rules_len;
 } arm_exec;
 
 /* PATH is an executable for arm64 and not for x86_64; its real path in CANON */
@@ -154,12 +159,105 @@ static const char *arm_shell(const char *path, arm_exec *x, bool *used)
     return path;
 }
 
+/* appends (allow file-read* (subpath "DIR")) and the like for DIR's real path; false: does not fit, or not a path for a rule */
+static bool arm_rule(char *to, size_t size, size_t *at, const char *head, const char *filter, const char *dir)
+{
+    char real[PATH_MAX];
+    if (!hao_realpath(dir, real)) return true;   /* not there: nothing to read */
+    size_t n = *at;
+    int w = snprintf(to + n, size - n, "\n(allow %s (%s \"", head, filter);
+    if (w < 0 || (size_t)w >= size - n) return false;
+    n += (size_t)w;
+    for (const char *c = real; *c; c++) {
+        if ((unsigned char)*c < 32 || n + 8 > size) return false;
+        if (*c == '"' || *c == '\\') to[n++] = '\\';
+        to[n++] = *c;
+    }
+    memcpy(to + n, "\"))", 4);
+    *at = n + 3;
+    return true;
+}
+
+/* DIR/HaoRuntime or DIR itself holds a translator: it and the ARM libraries it names may be read */
+static bool arm_runtime_rules(char *to, size_t size, size_t *at, const char *dir)
+{
+    char p[PATH_MAX], real[PATH_MAX];
+    if (snprintf(p, sizeof p, "%s/libhao.dylib", dir) >= (int)sizeof p || access(p, R_OK)) return true;
+    if (!arm_rule(to, size, at, "file-read* file-map-executable", "subpath", dir)) return false;
+    if (snprintf(p, sizeof p, "%s/guest-root", dir) >= (int)sizeof p || !hao_realpath(p, real)) return true;
+    if (!arm_rule(to, size, at, "file-read*", "subpath", real)) return false;
+    char *slash = strrchr(real, '/');
+    return !slash || snprintf(p, sizeof p, "%.*s/guest-cache", (int)(slash - real), real) >= (int)sizeof p ||
+           arm_rule(to, size, at, "file-read*", "subpath", p);
+}
+
+/* sandbox-exec's arguments with those rules after the app's own, and an ARM-only program as its prepared copy */
+static void arm_sandbox(arm_exec *x, char *const **av)
+{
+    char *const *a = *av;
+    size_t c = 0, i = 1, rules_at = 0, two = 0;
+    const char *rules = NULL;
+    while (a[c]) c++;
+    while (i < c && a[i][0] == '-' && a[i][1]) {   /* as getopt reads "D:f:n:p:" */
+        if (!strcmp(a[i], "--")) { i++; break; }
+        if (!strchr("Dfnp", a[i][1])) return;
+        bool own = a[i][2] != 0;
+        if (!own && i + 1 >= c) return;
+        if (a[i][1] == 'p') { rules = own ? a[i] + 2 : a[i + 1]; rules_at = i; two = own ? 0 : 1; }
+        i += own ? 1 : 2;
+    }
+    if (!rules || i >= c) return;
+    size_t len = strlen(rules), text = len + 8 * PATH_MAX, list = (c + 2) * sizeof(char *);
+    char *m = mmap(NULL, list + text, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) return;
+    char *to = m + list, dir[PATH_MAX];
+    memcpy(to, rules, len);
+    size_t at = len;
+    const char *prog = a[i], *copy = prog[0] == '/' ? arm_program(prog, x->out) : prog;
+    bool ok = true;
+    if (copy != prog) {   /* and what prepare-program.sh put around it: .../arm-programs/KEY */
+        const char *k = strstr(copy, "/arm-programs/"), *e = k ? strchr(k + 14, '/') : NULL;
+        ok = arm_rule(to, text, &at, "file-read* process-exec", "literal", copy) &&
+             (!e || snprintf(dir, sizeof dir, "%.*s", (int)(e - copy), copy) >= (int)sizeof dir || arm_rule(to, text, &at, "file-read*", "subpath", dir));
+    }
+    /* this library's own translator, and the one of the program: beside it, or in the app it belongs to */
+    Dl_info di;
+    const char *slash = dladdr((const void *)(uintptr_t)&converter_dir, &di) && di.dli_fname ? strrchr(di.dli_fname, '/') : NULL;
+    if (ok && slash && snprintf(dir, sizeof dir, "%.*s", (int)(slash - di.dli_fname), di.dli_fname) < (int)sizeof dir)
+        ok = arm_runtime_rules(to, text, &at, dir);
+    size_t first = at;
+    char up[PATH_MAX];
+    if (ok && copy[0] == '/' && hao_realpath(copy, up)) {
+        for (char *e; ok && first == at && (e = strrchr(up, '/')) && e != up; ) {
+            *e = 0;
+            static const char *const in[] = {"HaoRuntime", "MacOS/HaoRuntime"};
+            for (int k = 0; ok && k < 2 && first == at; k++)
+                if (snprintf(dir, sizeof dir, "%s/%s", up, in[k]) < (int)sizeof dir) ok = arm_runtime_rules(to, text, &at, dir);
+        }
+    }
+    if (!ok || at == len) { munmap(m, list + text); return; }
+    char **v = (char **)(void *)m;
+    size_t k = 0;
+    for (size_t j = 0; j < c; j++) {
+        if (j == rules_at) { v[k++] = (char *)(uintptr_t)"-p"; v[k++] = to; j += two; }
+        else v[k++] = j == i ? (char *)(uintptr_t)copy : a[j];
+    }
+    x->rules_map = m;
+    x->rules_len = list + text;
+    *av = v;
+}
+
 /* What to execute instead of PATH, with changed *AV and *EV where needed. arm_exec_done releases X afterwards. */
 static const char *arm_exec_prepare(arm_exec *x, const char *path, char *const **av, char *const **ev)
 {
     int saved = errno;
     bool shell = false;
-    x->argv_map = x->env_map = NULL;
+    x->argv_map = x->env_map = x->rules_map = NULL;
+    if (path && *av && !strcmp(path, "/usr/bin/sandbox-exec")) {
+        arm_sandbox(x, av);
+        errno = saved;
+        return path;
+    }
     const char *r = arm_program(path, x->out);
     if (r == path) r = arm_shell(path, x, &shell);
     int fd = r == path && path && *av && access(path, X_OK) == 0 ? open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
@@ -216,5 +314,6 @@ static void arm_exec_done(arm_exec *x)
     int saved = errno;
     if (x->argv_map) munmap(x->argv_map, x->argv_len);
     if (x->env_map) munmap(x->env_map, x->env_len);
+    if (x->rules_map) munmap(x->rules_map, x->rules_len);
     errno = saved;
 }

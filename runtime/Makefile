@@ -126,10 +126,10 @@ $(B)/bridge_x86_64.o: src/bridge_x86_64.S $(MIN_STAMP)
 # process-wide and the main executable stays dyld image 0 (src/process_identity.c).
 # src/oslog.c: guest os_log/os_signpost records composed in process (it says why).
 # LOCAL ADDITION: loaded into our copies of Apple's shells (src/shell_exec.c); not in any app
-$(B)/libhao_shell.dylib: src/shell_exec.c src/arm_program.h $(MIN_STAMP)
-	$(CC) $(FRONT_CFLAGS) -dynamiclib -install_name @rpath/libhao_shell.dylib -o $@ src/shell_exec.c
+$(B)/libhao_shell.dylib: src/shell_exec.c src/arm_program.h include/hao/path.h $(MIN_STAMP)
+	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_shell.dylib -o $@ src/shell_exec.c
 
-$(B)/libhao_identity.dylib: src/process_identity.c src/arm_program.h src/oslog.c src/native_bundle_identity.c src/app_move.c include/hao/app_move.h include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
+$(B)/libhao_identity.dylib: src/process_identity.c src/arm_program.h include/hao/path.h src/oslog.c src/native_bundle_identity.c src/app_move.c include/hao/app_move.h include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
 	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_identity.dylib -o $@ src/process_identity.c src/oslog.c src/native_bundle_identity.c src/app_move.c -lobjc -Wl,-U,_hao_cli_routed_start_version
 	codesign -s - -f $@
 

@@ -18,6 +18,7 @@
  * Instructions without a native translation call a64_exec (the oracle-
  * checked interpreter) as a helper on the in-memory state.
  */
+#include "hao/path.h"
 #include "hao/macho.h"
 #include "hao/runtime.h"
 #include <setjmp.h>
@@ -7626,7 +7627,7 @@ int hao_aot_open_trusted(const hao_aot_dir *d, const char *name, struct stat *st
 {
     char canon[PATH_MAX], p[PATH_MAX + 80], w[400];
     why[0] = 0;
-    if (!realpath(d->path, canon)) return -1;
+    if (!hao_realpath(d->path, canon)) return -1;
     if (!hao_aot_literal_ok(d->path, why, n)) return -1;
     if (snprintf(p, sizeof p, "%s/%s", canon, name) >= (int)sizeof p) return -1;
     struct stat l;
@@ -8601,7 +8602,7 @@ static int aot_open_dir_create(const hao_aot_dir *d, char *canon, size_t cn, cha
     while (L > 1 && lit[L - 1] == '/') lit[--L] = 0;
     if (!hao_aot_literal_ok(lit, why, n)) return -1;
     memcpy(probe, lit, L + 1);
-    while (!realpath(probe, canon)) {
+    while (!hao_realpath(probe, canon)) {
         if (errno != ENOENT) { snprintf(why, n, "%s: %s", probe, strerror(errno)); return -1; }
         char *s = strrchr(probe, '/');
         if (s == probe) { probe[1] = 0; continue; }

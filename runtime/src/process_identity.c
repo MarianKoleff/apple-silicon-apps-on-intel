@@ -30,6 +30,7 @@
  * native code to see, not evidence about the file: anyone can set it, and
  * stage 2 checks the file it opens itself (guest_sig.c).
  */
+#include "hao/path.h"
 #include <stdio.h>
 #include <crt_externs.h>
 #include <dlfcn.h>
@@ -94,7 +95,7 @@ static void plan_snapshot(void)
     const char *e = getenv("HAO_EXEC");
     char **argv = *_NSGetArgv();
     char a[1100], b[1100];
-    if (e && e[0] == '/' && *_NSGetArgc() > 0 && argv[0] && realpath(argv[0], a) && realpath(e, b) && !strcmp(a, b)) {
+    if (e && e[0] == '/' && *_NSGetArgc() > 0 && argv[0] && hao_realpath(argv[0], a) && hao_realpath(e, b) && !strcmp(a, b)) {
         if (strlen(e) < sizeof snap_plan.path) strcpy(snap_plan.path, e);
     } else if (*_NSGetArgc() >= 3 && !strcmp(argv[1], "--") && argv[2][0] == '/') {
         /* Representation only. The CLI still verifies the opened file.
@@ -103,7 +104,7 @@ static void plan_snapshot(void)
         const char *tags = getenv("OBJC_DISABLE_TAG_OBFUSCATION");
         if (&hao_cli_routed_start_version && hao_cli_routed_start_version == 1 && routed && arg &&
             tags && !strcmp(tags, "YES") && strlen(argv[2]) < sizeof snap_plan.path &&
-            realpath(argv[2], a) && !strcmp(a, routed)) {
+            hao_realpath(argv[2], a) && !strcmp(a, routed)) {
             strcpy(snap_plan.path, argv[2]);
             snap_plan.argc = *_NSGetArgc() - 2;
             snap_plan.argv = argv + 2;

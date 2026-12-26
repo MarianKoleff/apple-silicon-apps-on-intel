@@ -2,6 +2,16 @@
 
 Converter and installer share one version number (`VERSION`). Raise it for every build that leaves this repository.
 
+## 4.0.1 (2026-12-26)
+
+- **Tools that an app locks in start again.** Apps with AI agents start their tools (Python, FFmpeg) through macOS's `sandbox-exec` with strict rules of their own: "deny everything but these folders". Those rules
+  cannot know of the translator, so macOS refused it to the tool, which ended at once ("Library not loaded: ... libhao.dylib ... blocked by sandbox"). A converted app now adds one right to such rules: to read
+  the translator and Apple's ARM libraries. Nothing else can be read, and nothing written (`runtime/src/arm_program.h`, `arm_sandbox`; `tests/lockdown.c` checks both). In every version before.
+- Inside such a lock `realpath` is refused, because it asks about every folder above a file. The translator then found neither the ARM libraries nor a tool's own (Python extensions). It now takes the path of the opened file, as
+  macOS's loader does (`runtime/include/hao/path.h`).
+- Tools with ARM code only can be started that way, too.
+- Found with an Electron app whose agent runs Python and FFmpeg. Existing apps need no new conversion.
+
 ## 4.0 (2026-12-26)
 
 **Speed.** Electron apps start in about 40 % of the time, a new browser tab opens in 73 instead of 1,272 ms, pages run two to four times faster, and command-line tools in apps up to four times. Numbers and

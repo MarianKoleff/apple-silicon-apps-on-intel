@@ -37,7 +37,7 @@ for k,at in enumerate([5000,end-1,end-4097,end//2]+[random.randrange(4096,end) f
     c=bytearray(b); c[at]^=1<<random.randrange(8); open("bad_%02d.dylib"%k,"wb").write(c)
 P
 arm no_table clang -O1 "$t/no_table.c" libno_table.dylib -framework CoreFoundation; wait
-arm fork_run clang -O1 "$t/fork_run.c"; arm fork_exec clang -O1 "$t/fork_exec.c"; arm spawn clang -O1 "$t/spawn.c"
+arm fork_run clang -O1 "$t/fork_run.c"; arm fork_exec clang -O1 "$t/fork_exec.c"; arm spawn clang -O1 "$t/spawn.c"; arm lockdown clang -O1 "$t/lockdown.c"
 arm segments clang -O1 "$t/segments.c" -Wl,-segaddr,__FAR,0x110000000; arm divert clang -O1 "$t/divert.c") &
 # Go programs, with and without symbols, when a Go compiler is there
 (command -v go >/dev/null && for o in go_tasks go_stripped; do f=(); [[ $o == go_stripped ]] && f=(-ldflags "-s -w")
@@ -77,13 +77,13 @@ wait
 # At most four at a time; results are printed in this order when all have ended
 room() { while (( $(jobs -rp | wc -l) >= 4 )); do sleep 0.05; done; }
 mkdir -p HaoRuntime; for f in floats fcmp fpmix plain_ops vectors chains_*[0-9]; do cp $f $f.plain; done
-for f in j2 race churn announce mt al page_size pairs branches floats fcmp fpmix plain_ops signal_vectors no_table damaged pointers callbacks_1 callbacks_2 zone zone2 zone_speed video_quality many_types many_key_paths async_long_O async_long_Onone deep_stack ring_O ring_Onone types_in_setup {enum_optionals,optionals_through}_{O,Onone} struct_results fork_run fork_exec spawn segments divert cxx sandbox float_literal dates async_values key_paths decode_optional missing_values machine features go_tasks go_stripped; do
+for f in j2 race churn announce mt al page_size pairs branches floats fcmp fpmix plain_ops lockdown signal_vectors no_table damaged pointers callbacks_1 callbacks_2 zone zone2 zone_speed video_quality many_types many_key_paths async_long_O async_long_Onone deep_stack ring_O ring_Onone types_in_setup {enum_optionals,optionals_through}_{O,Onone} struct_results fork_run fork_exec spawn segments divert cxx sandbox float_literal dates async_values key_paths decode_optional missing_values machine features go_tasks go_stripped; do
     [[ $f == go_* && ! -f $f ]] && continue
     room; (prepare $f; touch $f.ready) &
 done; wait
 for f in *.embed; do [[ -f ${f%.embed}.ready ]] || { echo "FAIL  ${f%.embed} could not be prepared"; exit 1; }; done
 cp "$kit"/bin/libhao*.dylib HaoRuntime/; ln -sfn "$guest/guest-root" HaoRuntime/guest-root; ln -sfn "$guest/converter" HaoRuntime/converter
-mkdir -p tools/bin tools/share; echo data-ok > tools/share/d.txt; arm tools/bin/tool clang -O1 "$t/arm_tool.c"   # stays ARM-only
+mkdir -p tools/bin tools/share; echo data-ok > tools/share/d.txt; echo secret > secret.txt; arm tools/bin/tool clang -O1 "$t/arm_tool.c"   # stays ARM-only
 
 expect "generated code: rewritten, remapped, unmapped"    '^ALL OK' 30 ./j2
 expect "generated code: rewriting while another thread runs it" ' 0 stale' 20 ./race
@@ -93,7 +93,7 @@ expect "generated code: reuse with threads and signals"    'bad 0$' 25 ./mt 5
 expect "generated code: branches, loops, calls and flags between blocks" 'branches: [1-9][0-9]{3,} runs.* 0 wrong' 30 ./branches 3
 expect "pairs of registers are written in whole halves"    'pairs: 5120000 read, .* 0 wrong' 30 ./pairs
 # translated and worked out in C, one instruction after the other: the same
-both() { local n=$1; shift; perl -e 'alarm 60; exec @ARGV' "$kit/bin/hao" "$@" > both.$1.a 2>/dev/null; HAO_INTERP=1 perl -e 'alarm 60; exec @ARGV' "$kit/bin/hao" "$@" > both.$1.b 2>/dev/null
+both() { local n=$1; shift; perl -e 'alarm 60; exec @ARGV' "$kit/bin/hao" "$@" > both.$1.a 2>/dev/null; HAO_INTERP=1 perl -e 'alarm 150; exec @ARGV' "$kit/bin/hao" "$@" > both.$1.b 2>/dev/null
     if [[ $(wc -c < both.$1.a) -ge 100 ]] && cmp -s both.$1.a both.$1.b; then echo "ok    $n"; else echo "FAIL  $n"; diff both.$1.a both.$1.b | head -5; fi; }
 later both "fused multiply-add and conversions in every rounding mode" floats.plain
 later both "floating point comparisons and their branches"  fcmp.plain
@@ -164,6 +164,12 @@ later missing_values
 expect "the processor a converted program is told"         '^machine arm64 arm64 arm64 type 100000c 100000c arm64 1 translated 0$' 10 ./machine
 expect "ARM-only tool started by a converted app"          'agent exit 5' 40 ./spawn "$w/tools/bin/tool"
 wait
+# a tool locked in by the app's own rules: it runs, with the ARM libraries, and may read or write nothing more than without us
+for k in system bare; do
+    expect "a tool the app locks in ($k rules)"            'parts 60 map 50 key number 9' 15 ./lockdown $k ./sandbox
+    expect "an ARM-only tool locked in ($k rules)"         'sibling data-ok' 40 ./lockdown $k "$w/tools/bin/tool"
+    expect "the lock still holds ($k rules)"               '^r-r------- looked' 15 ./lockdown $k ./lockdown look "$w/tools/share/d.txt" "$w/HaoRuntime/libhao.dylib" "$w/secret.txt" "$guest/crashes.log" "$HOME/.zshrc"
+done
 expect "ARM features it is told about work"                '^features 30 wrong 0$' 20 ./features
 # In a home folder of its own, with this build's shells: a script, and env in a script, that start the ARM-only tool
 h="$w/home/Library/Application Support/Intel-Hao-Xcode27"; mkdir -p "$h/converter.d"; ln -s "$guest/guest-root" "$h/guest-root"
