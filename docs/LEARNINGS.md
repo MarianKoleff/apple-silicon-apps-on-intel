@@ -109,6 +109,9 @@ Tried and dropped
 - **Ask the object, not the documentation:** reflection says "reads" for a shader that casts const away; `heapTextureSizeAndAlign` is not for every texture; a forked child gets none of Metal's buffers.
 - **Our own calls go through our own hooks.** Allocating or copying inside the hook came back into it and waited for its own lock.
 
+- **An app that is ended without a crash report: look for who ended it.** `log show` for the ten seconds around it, with `syspolicyd`, `CoreServicesUIAgent` and `amfid`. An installer that did not open on a patched Mac looked like a broken
+  signature or our own fault; the log named a password question that this Mac cannot ask.
+
 ## Keeping translations between starts (tried on 2026-12-22, branch `keep-translations`)
 
 - It works technically: a list of the blocks that ran, in order, gives a cache of 150 MB for Electron in 4 seconds. The whole library would be

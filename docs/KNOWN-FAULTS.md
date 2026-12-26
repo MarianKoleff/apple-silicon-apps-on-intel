@@ -67,6 +67,7 @@ Swift/AppKit app with FFmpeg, and a very large SwiftUI app, all on one Mac (iMac
 | Symptom | Cause | Fixed in |
 |---|---|---|
 | "Working" for ever in part 3, with the installer from a downloaded image | macOS held back the download helper inside the image and waited for an answer | 4.1 |
+| "Open Anyway" does nothing: the installer is ended after a few seconds, no window, no crash report | not ours: macOS wants an administrator's password there, and on a patched Mac with a T1 chip (2016/2017, OpenCore Legacy Patcher) the question fails at once. The log says `DeviceAdminAuthentication is not supported on this machine`. It concerns every app that needs "Open Anyway" | repair the T1 support in the patcher, or start `Contents/Resources/payload/install.sh` of the installer in Terminal: the same installation |
 
 ## Speed
 
