@@ -21,7 +21,7 @@ It is developed with Claude Code. **To continue with it, open this folder in Cla
 ## Status
 
 Works in daily use on one Mac: iMac20,2 (Core i9-10910), macOS 26.7.4 (25G429), with an Electron app, a Chromium browser, a Tauri app, a sandboxed video converter a very large SwiftUI app and a 3D app.
-**Not yet tried on a second Mac or another macOS version;** reports are welcome. What still does not work: [docs/KNOWN-FAULTS.md](docs/KNOWN-FAULTS.md), "Limits". Changes: [CHANGELOG.md](CHANGELOG.md).
+On a second Mac (a 15-inch MacBook Pro from 2016, macOS 26.7.3 (25G342) through OpenCore Legacy Patcher) 4.1.1 is installed and the small test app of the installer runs; **bigger apps are not yet tried there.** Reports are welcome. What still does not work: [docs/KNOWN-FAULTS.md](docs/KNOWN-FAULTS.md), "Limits". Changes: [CHANGELOG.md](CHANGELOG.md).
 
 Good to know before you convert an app:
 
