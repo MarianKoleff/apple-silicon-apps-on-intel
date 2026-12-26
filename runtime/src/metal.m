@@ -16,8 +16,7 @@
  * Nothing is changed for an Apple GPU, and no draw goes through here in a program that never uses such a function. Not covered:
  * libraries compiled ahead (.metallib), targets with several samples or layers drawn at once.
  */
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include "metal_hooks.h"
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <pthread.h>
@@ -219,26 +218,26 @@ static NSMutableDictionary<NSString *, NSNumber *> *readers;       /* functions 
 static NSMutableSet *hooked;
 static _Atomic bool reading;                                       /* a library with one has been made */
 static _Atomic int passes;                                         /* encoders whose pipeline reads targets now */
-static const char pipeline_key, pass_key, views_key;
+static const char pipeline_key, pass_key;
 
 @interface HaoMetalPass : NSObject { @public id<MTLTexture> picture[MAX_TARGETS]; bool active; } @end
 @implementation HaoMetalPass
 - (void)dealloc { if (active) atomic_fetch_sub(&passes, 1); for (int k = 0; k < MAX_TARGETS; k++) [picture[k] release]; [super dealloc]; }
 @end
 
-/* The method of the object's own class is replaced by what `make` gives, once for a class; make gets the method that was there. */
-static void hook(id object, SEL sel, id (^make)(IMP was))
+void hao_metal_hook(const char *who, id object, SEL sel, id (^make)(IMP was))
 {
     const Class c = object_getClass(object);
     const Method m = class_getInstanceMethod(c, sel);
     if (!m) return;
-    NSString *key = [NSString stringWithFormat:@"%p %s", (void *)c, sel_getName(sel)];
+    NSString *key = [NSString stringWithFormat:@"%s %p %s", who, (void *)c, sel_getName(sel)];
     pthread_mutex_lock(&lock);
     const bool new = ![hooked containsObject:key];
     if (new) [hooked addObject:key];
     pthread_mutex_unlock(&lock);
     if (new) class_replaceMethod(c, sel, imp_implementationWithBlock(make(method_getImplementation(m))), method_getTypeEncoding(m));
 }
+static void hook(id object, SEL sel, id (^make)(IMP was)) { hao_metal_hook("target", object, sel, make); }
 static unsigned bits_of(NSString *function)
 {
     if (!function) return 0;
@@ -247,21 +246,12 @@ static unsigned bits_of(NSString *function)
     pthread_mutex_unlock(&lock);
     return b;
 }
-static id<MTLTexture> plain(id<MTLTexture> t, NSUInteger level, NSUInteger slice)       /* one picture of a texture, +1 */
+/* One picture of a texture, +1. A view keeps its texture, so it must not be kept by the texture itself: both would stay for ever. */
+static id<MTLTexture> plain(id<MTLTexture> t, NSUInteger level, NSUInteger slice)
 {
     if (t.textureType == MTLTextureType2D && !level && !slice) return [t retain];
     if (t.sampleCount > 1 || t.textureType == MTLTextureType3D) return nil;
-    @synchronized (t) {
-        NSMutableDictionary *d = objc_getAssociatedObject(t, &views_key);
-        if (!d) { d = [NSMutableDictionary dictionary]; objc_setAssociatedObject(t, &views_key, d, OBJC_ASSOCIATION_RETAIN); }
-        NSNumber *k = @((unsigned long long)level << 32 | slice);
-        id<MTLTexture> v = d[k];
-        if (!v) {
-            v = [[t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)] autorelease];
-            if (v) d[k] = v;
-        }
-        return [v retain];
-    }
+    return [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
 }
 static inline void before_draw(id<MTLRenderCommandEncoder> x)
 {
@@ -312,6 +302,25 @@ static void hook_drawing(id<MTLDevice> device)                     /* when the f
     } copy] autorelease]; });
     [q release];
 }
+/* A barrier for buffers alone lets the next dispatch start too early on AMD (26.7: over 90 of 100 in the test), one for resources too;
+ * one that names textures as well holds. */
+enum { ALL_SCOPES = MTLBarrierScopeBuffers | MTLBarrierScopeTextures };
+static id concurrent(id<MTLComputeCommandEncoder> x)
+{
+    static _Atomic(Class) last;
+    if (!x) return x;
+    if (atomic_exchange(&last, object_getClass(x)) != object_getClass(x)) {
+        hook(x, @selector(memoryBarrierWithScope:), ^id(IMP was) { return [[^(id s, MTLBarrierScope scope) {
+            ((void (*)(id, SEL, MTLBarrierScope))was)(s, @selector(memoryBarrierWithScope:), scope | ALL_SCOPES);
+        } copy] autorelease]; });
+        hook(x, @selector(memoryBarrierWithResources:count:), ^id(IMP was) { return [[^(id s, const id *resources, NSUInteger n) {
+            ((void (*)(id, SEL, const id *, NSUInteger))was)(s, @selector(memoryBarrierWithResources:count:), resources, n);
+            [(id<MTLComputeCommandEncoder>)s memoryBarrierWithScope:ALL_SCOPES];
+        } copy] autorelease]; });
+    }
+    [x memoryBarrierWithScope:ALL_SCOPES];
+    return x;
+}
 static void hook_computing(id<MTLDevice> device)
 {
     id<MTLCommandQueue> q = [device newCommandQueue];
@@ -319,13 +328,11 @@ static void hook_computing(id<MTLDevice> device)
     if (c) {
         hook(c, @selector(computeCommandEncoderWithDispatchType:), ^id(IMP was) { return [[^id(id s, MTLDispatchType t) {
             id<MTLComputeCommandEncoder> x = ((id (*)(id, SEL, MTLDispatchType))was)(s, @selector(computeCommandEncoderWithDispatchType:), t);
-            if (t == MTLDispatchTypeConcurrent) [x memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-            return x;
+            return t == MTLDispatchTypeConcurrent ? concurrent(x) : x;
         } copy] autorelease]; });
         hook(c, @selector(computeCommandEncoderWithDescriptor:), ^id(IMP was) { return [[^id(id s, MTLComputePassDescriptor *d) {
             id<MTLComputeCommandEncoder> x = ((id (*)(id, SEL, id))was)(s, @selector(computeCommandEncoderWithDescriptor:), d);
-            if (d.dispatchType == MTLDispatchTypeConcurrent) [x memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-            return x;
+            return d.dispatchType == MTLDispatchTypeConcurrent ? concurrent(x) : x;
         } copy] autorelease]; });
     }
     [q release];
@@ -374,6 +381,7 @@ __attribute__((visibility("default"))) void hao_metal_device(id<MTLDevice> d)
     dispatch_once(&once, ^{ readers = [NSMutableDictionary new]; hooked = [NSMutableSet new]; });
     @autoreleasepool {
         hook_computing(d);
+        hao_metal_copies(d);
         hook(d, @selector(newLibraryWithSource:options:error:), ^id(IMP was) { return [[^id(id s, NSString *source, id options, NSError **e) {
             NSString *t = source_for(s, source);
             id l = ((id (*)(id, SEL, id, id, NSError **))was)(s, @selector(newLibraryWithSource:options:error:), t, options, e);

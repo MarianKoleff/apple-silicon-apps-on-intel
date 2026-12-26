@@ -57,6 +57,10 @@ Swift/AppKit app with FFmpeg, and a very large SwiftUI app, all on one Mac (iMac
 |---|---|---|
 | A 3D view or rendered picture is black, no error anywhere | a shader reads the target it draws into; macOS compiles that for an AMD card, but the value is always 0 | 4.1 |
 | Computing on the graphics card gives wrong or changing numbers | AMD's driver drops the order between concurrent compute encoders | 4.1 |
+| The same, inside one encoder with barriers | a barrier for buffers alone does not hold on some AMD cards | 4.1.1 |
+| Long animations fail or pictures come out empty; the card's memory only grows | each layer of a target a shader reads was kept for ever (new in 4.1) | 4.1.1 |
+| Drawing or computing is many times slower than the card could do | the app keeps its data in shared buffers, which a card reads over the bus | 4.1.1 |
+| A thread stands still for ever, no crash | it had blocked the signals for processor faults and met one | 4.1.1 |
 
 ## Installer
 
@@ -77,7 +81,8 @@ Repair for the last one, if it ever shows again: give the file a new entry with 
 ## Limits
 
 - **Path tracing on an AMD card:** its maker dropped these cards, and AMD's compiler in macOS needs more than 15 minutes and 34 GB of memory for one of the large programs. It stays on the processor. See LEARNINGS.md, "Dead ends".
-- Graphics: shaders compiled ahead (`.metallib`) that read their target are not repaired, only those an app compiles from source. Tried on one card (Radeon Pro 5700 XT).
+- Graphics: shaders compiled ahead (`.metallib`) that read their target are not repaired, only those an app compiles from source. Tried on two cards (Radeon Pro 5700 XT, Radeon Pro 450).
+- Graphics: an app that keeps its data in shared buffers *and* uses indirect command buffers, residency sets, Metal 4, ray tracing or buffer addresses gets no copies on the card, so it stays slow there.
 - An ARM-only tool started by one of Apple's or another maker's Intel programs fails, unless that program is a shell, `env`, `nice` or `nohup` (from 2.3).
   Examples: `xargs`, `make`, an Intel Python; also `system()` and `popen()` inside the app.
 - Tools locked in with rules from a file or by name (`sandbox-exec -f`, `-n`) are not helped yet, only with rules given as text (`-p`). Inside such a lock an ARM-only tool must be started directly, not by another tool.

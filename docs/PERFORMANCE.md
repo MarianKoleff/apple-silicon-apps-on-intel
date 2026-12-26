@@ -34,6 +34,19 @@ A 3D app in a copy, against 4.0.1. Billions of processor cycles, because seconds
 | Geometry programs | 90 | 88 |
 | Drawing with the graphics card, a deferred renderer | black | right, 5 to 6 s (first time longer: shaders) |
 
+## What 4.1.1 gained
+
+Copies of shared buffers in the card's memory, `scripts/measure/card_memory.m`, milliseconds. "Best": everything put on the card by hand.
+
+| | Radeon Pro 5700 XT: 4.1 / 4.1.1 / best | Radeon Pro 450 (2 GB): 4.1 / 4.1.1 / best |
+|---|---|---|
+| Still 3D model, 6 million triangles | 15.3 / 1.5 / 1.5 | 32.3 / 5.9 / 6.0 |
+| Model that changes for every picture | 5.2 / 3.1 / 3.1 | 11.2 / 6.6 / 6.6 |
+| Language model of 1 GB, one token | 349 / 77 / 78 | 385 / 352 / 353 |
+| 20,000 tiny draws | 1.2 / 1.4 / 1.2 | 2.4 / 3.4 / - |
+
+A 3D app and an Electron app, which look after the card's memory themselves: the same time, the same pictures.
+
 ## How to measure
 
 1. Copy the app: `cp -Rc /Applications/X.app /tmp/X.app`. Never measure or change the installed one, never open a copy that registers URL schemes or shares its settings with the real app.
@@ -63,5 +76,6 @@ A 3D app in a copy, against 4.0.1. Billions of processor cycles, because seconds
 | `scripts/coverage.py --try APP` | blocks the encoder rejects, in the code of whole apps (80 million blocks take about two minutes) |
 | `tests/signal_vectors.c`, `mt.c`, `branches.c`, `announce.c`, `race.c` | signals, threads, rewritten code |
 | `tests/pictures.js` through `browser.py` (`RAW=1 BENCH=...`) | pictures, sound, compression as checksums: must be the same with both versions |
+| `tests/webgl.js` in the app of `electron_bench.py` | the same for the graphics card, through a browser engine |
 | `tests/electron_stress.js`, three at once, twice | rare faults under load |
 | `tests/run.sh` | all the quick ones |

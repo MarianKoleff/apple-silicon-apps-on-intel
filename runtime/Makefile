@@ -129,13 +129,13 @@ $(B)/bridge_x86_64.o: src/bridge_x86_64.S $(MIN_STAMP)
 $(B)/libhao_shell.dylib: src/shell_exec.c src/arm_program.h include/hao/path.h $(MIN_STAMP)
 	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_shell.dylib -o $@ src/shell_exec.c
 
-$(B)/libhao_identity.dylib: src/process_identity.c src/arm_program.h include/hao/path.h src/oslog.c src/native_bundle_identity.c src/app_move.c include/hao/app_move.h include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
-	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_identity.dylib -o $@ src/process_identity.c src/oslog.c src/native_bundle_identity.c src/app_move.c -lobjc -Wl,-U,_hao_cli_routed_start_version
+$(B)/libhao_identity.dylib: src/process_identity.c src/arm_program.h include/hao/path.h src/oslog.c src/native_bundle_identity.c src/app_move.c src/metal_writes.c include/hao/app_move.h include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
+	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_identity.dylib -o $@ src/process_identity.c src/oslog.c src/native_bundle_identity.c src/app_move.c src/metal_writes.c -lobjc -Wl,-U,_hao_cli_routed_start_version
 	codesign -s - -f $@
 
 # LOCAL ADDITION: brings Foundation and Metal, so only a program that asks for a graphics processor loads it (src/metal_gate.c)
-$(B)/libhao_metal.dylib: src/metal.m $(MIN_STAMP)
-	$(CC) $(FRONT_CFLAGS) -dynamiclib -fvisibility=hidden -install_name @rpath/libhao_metal.dylib -o $@ $< -framework Foundation -framework Metal
+$(B)/libhao_metal.dylib: src/metal.m src/metal_copies.m src/metal_hooks.h $(MIN_STAMP)
+	$(CC) $(FRONT_CFLAGS) -dynamiclib -fvisibility=hidden -install_name @rpath/libhao_metal.dylib -o $@ src/metal.m src/metal_copies.m -framework Foundation -framework Metal -framework IOKit
 	codesign -s - -f $@
 
 # Swift overlays are optional at runtime: do not link this into libhao or the

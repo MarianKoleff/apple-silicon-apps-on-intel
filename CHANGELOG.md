@@ -2,6 +2,23 @@
 
 Converter and installer share one version number (`VERSION`). Raise it for every build that leaves this repository.
 
+## 4.1.1 (2026-12-26)
+
+- **Shared buffers get a copy in the graphics card's own memory** (`runtime/src/metal_copies.m`, `metal_writes.c`). Apple silicon has one memory, so programs made only for it keep everything in shared buffers. A card reads those over the
+  bus, 8 to 35 times slower than its own memory. A buffer that the card only reads and nobody changes is now copied to the card by itself. The app's own buffer always stays the current one: its pages are write-protected while a copy is in use,
+  so the first change, by the program, by macOS or by the card, ends the use of the copy.
+  - Gain in our test programs on a Radeon Pro 5700 XT (16 GB) / Radeon Pro 450 (2 GB): a still 3D model 10 / 5.5 times faster, a model that changes for every picture 1.7 / 1.7, a language model 4.5 / 1.1. This is all these cards can give:
+    the same as with the data put on the card by hand. 20,000 tiny draws cost 0.3 / 1 ms more.
+  - **Apps that ask whether the card has a memory of its own gain nothing**, because they do this themselves. Every large app we looked at asks. It is meant for those that do not.
+  - Cards with 2 to 8 GB: at least a quarter of the card, 512 MB or more, stays free, counted over all programs. Copies that are no longer read make room for new ones, and all give way before the app allocates something large.
+- **Barriers inside a concurrent compute encoder hold on AMD cards.** With the usual barrier for buffers the next step started too early in over 90 of 100 cases on the Radeon Pro 5700 XT; results were silently wrong. The barrier now names
+  textures as well, which holds. (The Radeon Pro 450 does not have this fault.) In 4.1 only the order *between* encoders was repaired.
+- **Memory leak on the graphics card, new in 4.1:** targets that a shader reads were never given back if they had several layers. A renderer lost about 200 MB for each picture; long animations would have run out of memory, and heavy pictures came out empty.
+- A thread that blocked the signals for processor faults and then met one hung for ever. These two signals are no longer really blocked.
+- New tests: `metal_copies.m` (random programs, compared with a model on the processor; with a deliberately broken version it finds the faults), barriers in `metal.m`; `scripts/measure/card_memory.m` measures what a card can gain.
+- Tried on two Macs for the first time: the graphics part also on a MacBook Pro of 2016 (Radeon Pro 450, macOS 26.7.3). Not tried: other cards, the whole translator on that MacBook.
+- Existing apps need no new conversion.
+
 ## 4.1 (2026-12-26)
 
 - **Floating point in vectors is translated natively in every mode.** Programs that render or simulate run their threads with "flush to zero" on (`FPCR.FZ`). Every vector operation of such a thread went through the slow, exact way, about a

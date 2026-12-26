@@ -49,7 +49,7 @@ for k in 1 2; do "$clt/usr/bin/python3" "$t/callbacks.py" $k 150 > callbacks_$k.
 clang -w -O1 -fobjc-arc -arch x86_64 callbacks_$k.m -framework Foundation -o callbacks_${k}_native && ./callbacks_${k}_native > callbacks_$k.native; done) &
 (arm zone clang -O1 -fobjc-arc "$t/zone.m" -framework Foundation; arm zone2 clang -O1 -fobjc-arc "$t/zone2.m" -framework Foundation
 arm zone_speed clang -O1 -fobjc-arc "$t/zone_speed.m" -framework Foundation
-arm metal clang -O1 -fobjc-arc "$t/metal.m" -framework Foundation -framework Metal; mv metal metal.plain
+arm metal clang -O1 -fobjc-arc "$t/metal.m" -framework Foundation -framework Metal; mv metal metal.plain; arm metal_copies clang -O1 -fobjc-arc "$t/metal_copies.m" -framework Foundation -framework Metal; mv metal_copies metal_copies.plain
 arm video_quality clang -O1 "$t/video_quality.m" -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 arm cxx clang++ -std=c++17 -O1 "$t/cxx.cpp"
 arm lib.dylib clang++ -std=c++17 -O1 -dynamiclib "$t/sandbox_lib.cpp"; arm sandbox clang -O1 "$t/sandbox_main.c" -lsandbox) &
@@ -100,8 +100,8 @@ both() { local n=$1; shift; perl -e 'alarm 60; exec @ARGV' "$kit/bin/hao" "$@" >
 # A graphics processor that is not Apple's: libhao_metal.dylib must repair what macOS alone gets wrong on it (metal.m)
 graphics() { local o; o=$(perl -e 'alarm 60; exec @ARGV' "$kit/bin/hao" ./metal.plain 2>&1)
     [[ "$o" == "no graphics processor" ]] && { echo "ok    graphics: none in this Mac"; return; }
-    if [[ "$o" == $'0.75 1.25 0.339844 0\n0.75 1.25 0.350098 1\n0.75 1.25 0.359863 0\nchain 0: 0 wrong\nchain 1: 0 wrong\nchain 2: 0 wrong\nchain 3: 0 wrong' ]]
-    then echo "ok    graphics: shaders that read their target; the order of concurrent encoders"; else echo "FAIL  graphics"; head -8 <<<"$o"; fi; }
+    if [[ "$o" == $'0.75 1.25 0.339844 0\n0.75 1.25 0.350098 1\n0.75 1.25 0.359863 0\nchain 0: 0 wrong\nchain 1: 0 wrong\nchain 2: 0 wrong\nchain 3: 0 wrong\nbarrier 0: 0 wrong\nbarrier 1: 0 wrong' ]]
+    then echo "ok    graphics: shaders that read their target; the order of concurrent encoders and dispatches"; else echo "FAIL  graphics"; head -8 <<<"$o"; fi; }
 later both "fused multiply-add and conversions in every rounding mode" floats.plain
 later both "floating point comparisons and their branches"  fcmp.plain
 later both "random floating point programs"                 fpmix.plain 3000 $RANDOM
@@ -110,6 +110,7 @@ later both "vector instructions, every form"                vectors.plain
 later both "floating point: every form, mode and odd number"  fpmodes_noisy.plain
 later both "the same in a program that never reads the flags" fpmodes_quiet.plain
 later graphics
+for k in 1 $((RANDOM + 2)); do expect "graphics: copies in the card's memory, random programs ($k)" '^seed .* results compared, 0 wrong|^no separate graphics card' 90 "$kit/bin/hao" ./metal_copies.plain $k 3000; done
 for f in chains_*.plain; do later both "random chains on the same vector registers (${f//[!0-9]/})" $f; done
 expect "a signal handler changes a vector register"        '^signal vectors ok 1500' 40 ./signal_vectors
 expect "a signed library loads"                            '^taken 1 of 1' 20 ./damaged ./libwhole.dylib

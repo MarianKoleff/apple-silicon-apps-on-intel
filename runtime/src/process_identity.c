@@ -991,10 +991,20 @@ static void mask_note(int how, const sigset_t *set, const sigset_t *old)
     h(sync_masked(&n));
 }
 
+/* LOCAL CHANGE: SIGSEGV and SIGBUS are never really blocked. A fault with its signal blocked is tried again by xnu for ever, and the
+ * translator needs faults it can repair (its probes, pages of buffers with a copy on the graphics card). A thread also hands its mask
+ * to the threads it makes, so it has to hold from the start. Blocking them never kept a program's own faults away either. */
+static const sigset_t *without_faults(int how, const sigset_t *set, sigset_t *s)
+{
+    if (!set) return NULL;
+    *s = *set;
+    if (how != SIG_UNBLOCK) { sigdelset(s, SIGSEGV); sigdelset(s, SIGBUS); }
+    return s;
+}
 static int hao_pthread_sigmask(int how, const sigset_t *set, sigset_t *oset)
 {
     sigset_t s, o;
-    if (set) s = *set;   /* oset may be set */
+    set = without_faults(how, set, &s);   /* oset may be set */
     int r = pthread_sigmask(how, set, oset ? oset : &o);
     if (r == 0 && set) mask_note(how, &s, oset ? oset : &o);
     return r;
@@ -1003,7 +1013,7 @@ static int hao_pthread_sigmask(int how, const sigset_t *set, sigset_t *oset)
 static int hao_sigprocmask(int how, const sigset_t *set, sigset_t *oset)
 {
     sigset_t s, o;
-    if (set) s = *set;
+    set = without_faults(how, set, &s);
     int r = sigprocmask(how, set, oset ? oset : &o);
     if (r == 0 && set) mask_note(how, &s, oset ? oset : &o);
     return r;
@@ -1261,6 +1271,7 @@ static const struct { const void *replacement, *original; } hao_interposers[] = 
 const void *hao_oslog_original(const void *fn);   /* src/oslog.c */
 const void *hao_bundle_original(const void *fn);
 const void *hao_app_move_original(const void *fn);   /* LOCAL ADDITION: src/app_move.c */
+const void *hao_metal_writes_original(const void *fn);   /* LOCAL ADDITION: src/metal_writes.c */
 const void *hao_identity_original(const void *fn)
 {
     const void *o = hao_oslog_original(fn);
@@ -1268,6 +1279,8 @@ const void *hao_identity_original(const void *fn)
     o = hao_bundle_original(fn);
     if (o) return o;
     o = hao_app_move_original(fn);
+    if (o) return o;
+    o = hao_metal_writes_original(fn);
     if (o) return o;
     for (size_t i = 0; i < sizeof hao_interposers / sizeof *hao_interposers; i++)
         if (hao_interposers[i].replacement == fn) return hao_interposers[i].original;

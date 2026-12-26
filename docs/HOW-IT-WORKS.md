@@ -280,9 +280,22 @@ The functions that hand an app a graphics processor go through `metal_gate.c`. I
 of the driver's classes, once per class:
 - **Libraries from source:** a fragment parameter or structure member with `[[color(n)]]` becomes a texture (slot 127 - n) read at the pixel's place. Only functions that do this are changed. Their pipelines get the targets of the render pass
   bound, and each draw waits for the one before (`MTLBarrierScopeRenderTargets`).
-- **Concurrent compute encoders** start with a barrier for buffers and textures.
+- **Concurrent compute encoders** start with a barrier for buffers and textures, and every barrier inside them names both: one for buffers alone does not hold on some AMD cards.
 - **Memoryless textures** become private ones; targets made after such a library may be read by shaders.
 An app that never does this pays for one test of a counter per draw. `tests/metal.m` shows each fault natively and its repair.
+
+### Copies in the card's own memory (`metal_copies.m`, `metal_writes.c`, 4.1.1)
+A card reads a shared buffer over the bus. A shared buffer of 64 KB or more that shaders only read is therefore copied to the card, and the shaders are given the copy. The rule: **the app's own buffer is always current, only a copy can be out of
+date, and whatever is not understood uses the app's buffer.**
+- **When:** after several command buffers read it without a change. Its pages are made read-only, then the copy is made. Each change doubles the number of reads before the next try (up to 1024), so buffers that change all the time cost nothing.
+- **The program writes:** the first write faults, `hao_on_fault` asks `hao_metal_fault`, the pages are free again and the copy is out of use. **macOS writes** (`read`, `recv`, `vm_copy`): that would fail instead of faulting, so those calls
+  announce themselves before (`metal_writes.c`, in `libhao_identity`).
+- **The card writes:** macOS tells for each pipeline which buffers it writes (reflection). Unknown pipelines count as writing. Buffers reached another way (argument buffers, `gpuAddress`, texture views) get no copy; programs that use indirect
+  command buffers, residency sets, Metal 4 queues, ray tracing structures or wait for shared events get none at all.
+- **Between encoding and commit** an app may still change a buffer. At commit every copy used is checked, and one that is out of date is filled again directly ahead of the command buffer, in the app's own queue.
+- **Memory:** a quarter of the card, at least 512 MB, stays free over all programs (the driver's `vramFreeBytes`); copies take half the card at most, go when the app allocates something large, and the longest unused go first for a new one.
+- **Not seen:** a shader that is given `device const T *`, casts the const away and writes; macOS itself reports that it reads.
+`tests/metal_copies.m` compares random programs with a model; `scripts/measure/card_memory.m` measures (`best`: with everything on the card by hand).
 
 ### Two signatures in one file (`libval.c`, `hao_codesig_intel_first`)
 macOS keeps the signatures of a file in memory and accepts only one signer. Before the translator registers an ARM part, it registers the Intel part of the same file; else that one would be refused later and the

@@ -37,6 +37,23 @@ static int chained(id<MTLDevice> d, id<MTLCommandQueue> q, int kind) {
         [w endEncoding]; [c commit]; [c waitUntilCompleted]; wrong += memcmp(h.contents, A[0], N * 4) != 0; } }
     return wrong;
 }
+// One concurrent encoder, a barrier after every step: 32 times written, then read. kind 0 for all buffers, 1 for this one
+static int barred(id<MTLDevice> d, id<MTLCommandQueue> q, int kind) {
+    enum { STEPS = 32, N = 16384 }; int wrong = 0; NSError *e = nil;
+    id<MTLLibrary> l = [d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void put(device uint *a [[buffer(0)]], constant uint &v [[buffer(2)]], uint i [[thread_position_in_grid]]) { a[i] = i * v; }\n"
+        "kernel void look(device const uint *a [[buffer(0)]], device uint *o [[buffer(1)]], uint i [[thread_position_in_grid]]) { uint s = i; for (uint k = i; k < 16384; k += 256) s = s * 31 + a[k]; o[i] = s; }\n" options:nil error:&e];
+    id<MTLComputePipelineState> put = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"put"] error:&e], look = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"look"] error:&e]; if (!put || !look) return -1;
+    id<MTLBuffer> a = [d newBufferWithLength:N * 4 options:0], o = [d newBufferWithLength:STEPS * 1024 options:0]; const id<MTLResource> only[1] = {a};
+    for (uint32_t r = 0; r < 20; r++) @autoreleasepool {
+        id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> x = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        for (uint32_t j = 0; j < STEPS; j++) for (int part = 0; part < 2; part++) {
+            const uint32_t v = r * 1000 + j * 7 + 1; [x setComputePipelineState:part ? look : put]; [x setBuffer:a offset:0 atIndex:0]; [x setBuffer:o offset:j * 1024 atIndex:1]; [x setBytes:&v length:4 atIndex:2];
+            [x dispatchThreads:MTLSizeMake(part ? 256 : N, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (kind) [x memoryBarrierWithResources:only count:1]; else [x memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+        [x endEncoding]; [c commit]; [c waitUntilCompleted];
+        for (uint32_t j = 0; j < STEPS; j++) for (uint32_t i = 0; i < 256; i++) { uint32_t s = i; for (uint32_t k = i; k < N; k += 256) s = s * 31 + k * (r * 1000 + j * 7 + 1); if (((uint32_t *)o.contents)[j * 256 + i] != s) { wrong++; break; } } }
+    return wrong;
+}
 int main(void) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) { puts("no graphics processor"); return 0; }
     NSError *e = nil; id<MTLLibrary> l = [d newLibraryWithSource:source options:nil error:&e]; if (!l) { puts(e.localizedDescription.UTF8String); return 1; }
@@ -55,4 +72,5 @@ int main(void) { @autoreleasepool {
     [w copyFromTexture:c sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:1024]; [w endEncoding]; [b commit]; [b waitUntilCompleted];
     const float *f = (const float *)out.contents; for (k = 2; k < 5; k++) printf("%g %g %g %g\n", f[4 * k], f[4 * k + 1], f[4 * k + 2], f[4 * k + 3]);
     for (k = 0; k < 4; k++) printf("chain %d: %d wrong\n", k, chained(d, q, k));
+    for (k = 0; k < 2; k++) printf("barrier %d: %d wrong\n", k, barred(d, q, k));
 } }

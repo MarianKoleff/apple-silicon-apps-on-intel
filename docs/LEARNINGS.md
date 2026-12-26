@@ -94,9 +94,20 @@ Tried and dropped
 - **What others wrote is a lead, not a fact.** "AMD ignores barriers in concurrent encoders" was the common explanation for wrong results. Measured on macOS 26.7: barriers work; what fails is the order between two concurrent encoders, which Metal
   should keep by itself. So one barrier per encoder is enough and nothing has to run one after the other.
 - **Main memory is far away from a graphics card** (Radeon Pro 5700 XT): 3.7 GB/s in a row and 33 million reads/s here and there, against 31 GB/s and 1,150 million in its own memory; copying there: 9.6 GB/s. Apps that ask `hasUnifiedMemory` keep their data on
-  the card by themselves. Doing it for those that do not would need to know every write of the app into such a buffer; not tried.
+  the card by themselves. Since 4.1.1 the others get it from us, see below.
 - **A program from the internet is held back when it is started, not when it is copied.** A disk image we make here has no mark, so our own tests never saw it. Tests of an installer must set the mark themselves.
   Ours then caught the first repair: `ditto --noqtn` keeps the mark on macOS 26, `cp` too; only `xattr -d` removes it.
+
+### Card memory, 4.1.1 (December 2026)
+
+- **Look for the real app before you build.** The copies work and reach all a card can give, but every large app we have asks for `hasUnifiedMemory` and does it by itself (search its programs for that name: a minute). We searched last, not first.
+- **Test on the smallest hardware, not the largest.** On 16 GB everything was fast; on 2 GB the first rule gave nothing, because copies nobody read any more kept the space. A pretended limit (`hao_metal_copies_card`) shows this on any card.
+- **Where all are read in turn and not all fit, those that are there must stay.** "The longest unused goes" alone would copy everything again for each picture. A copy only goes for a buffer that was read three times while it was not read once.
+- **"Barriers work" was only half true** (4.1): we had tested barriers between encoders. Inside one, a barrier for buffers alone fails on the Radeon Pro 5700 XT and holds on the Radeon Pro 450. It showed as a rare fault in the random test, also with 4.1:
+  a fault that stays when you take your change away is not yours, and worth more than the one you were looking for.
+- **Memory of the card has to be watched as well** (`currentAllocatedSize` every 100 command buffers). A leak of 200 MB per picture passed all tests on a card with 16 GB. Empty pictures in a heavy scene were its only sign, and looked like a limit of the card.
+- **Ask the object, not the documentation:** reflection says "reads" for a shader that casts const away; `heapTextureSizeAndAlign` is not for every texture; a forked child gets none of Metal's buffers.
+- **Our own calls go through our own hooks.** Allocating or copying inside the hook came back into it and waited for its own lock.
 
 ## Keeping translations between starts (tried on 2026-12-22, branch `keep-translations`)
 

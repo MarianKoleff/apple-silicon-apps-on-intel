@@ -1,6 +1,6 @@
 # Continue here
 
-State of 26 December 2026, version 4.1. How to work on this, the rules and the map of the code: [../CLAUDE.md](../CLAUDE.md).
+State of 26 December 2026, version 4.1.1. How to work on this, the rules and the map of the code: [../CLAUDE.md](../CLAUDE.md).
 
 ## What is where
 
@@ -22,8 +22,8 @@ State of 26 December 2026, version 4.1. How to work on this, the rules and the m
 3. **Speed, ideas:** each process copies a library's code into memory of its own before checking it; one checked copy for all would save memory and time, but touches the protection above. Two searches of
    a library's code at the start could become one. Callbacks could save fewer registers.
 4. **Programs that still cannot start ARM-only tools:** `make`, `xargs`, `system()`, `popen()` and other makers' Intel programs.
-5. **Graphics:** tried with one AMD card. Others (older ones with 64 lanes, Intel's own graphics) are worth a run of `tests/metal.m`. Buffers in main memory are slow for a card (LEARNINGS, 4.1): an app that takes for granted that
-   memory is shared would gain a lot if they were kept on the card, but every write of the app into them must be noticed.
+5. **Graphics:** tried with a Radeon Pro 5700 XT and, the graphics part alone, a Radeon Pro 450. Others (Vega, cards with 4 to 8 GB) are worth a run of `tests/metal.m`, `tests/metal_copies.m` and `scripts/measure/card_memory.m`.
+   The copies on the card have not met a real app yet that needs them: the next graphics app that does not ask for `hasUnifiedMemory` is the test (`hao_metal_copies_stats` counts them).
 6. **Known faults:** generic code with `Float16`; see KNOWN-FAULTS.md, Limits.
 
 ## When an app has a new version

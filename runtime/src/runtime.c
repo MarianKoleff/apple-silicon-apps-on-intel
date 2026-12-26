@@ -3911,6 +3911,12 @@ void hao_on_fault(int sig, siginfo_t *si, void *ctx, uint64_t tok)
         fault_resume(uc, fe, HAO_RESUME_PROBE);
         return;
     }
+    /* LOCAL ADDITION: a write (bit 1 of the error code) to a graphics buffer with a copy on the card (metal_copies.m) */
+    extern bool hao_metal_repaired(uint64_t address);
+    if ((sig == SIGBUS || sig == SIGSEGV) && si->si_code > 0 && (uc->uc_mcontext->__es.__err & 2) && hao_metal_repaired(addr)) {
+        fault_resume(uc, fe, HAO_RESUME_COMMPAGE);
+        return;
+    }
     /* the same fault, stale: another signal's frame was set up first (Rosetta delivers a pending SIGALRM
      * before it), so the context stands at _sigtramp's entry. Let that handler run; the load faults again,
      * cleanly, when it returns (as a stale NX fault, below) */

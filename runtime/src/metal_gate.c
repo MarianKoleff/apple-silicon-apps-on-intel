@@ -9,6 +9,7 @@
 #include <string.h>
 
 static void (*suit)(void *device);
+static bool (*repair)(uintptr_t);                                 /* metal_copies.m */
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void load(void)
 {
@@ -17,7 +18,18 @@ static void load(void)
     char path[PATH_MAX];
     if (!slash || snprintf(path, sizeof path, "%.*s/libhao_metal.dylib", (int)(slash - info.dli_fname), info.dli_fname) >= (int)sizeof path) return;
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (h) suit = (void (*)(void *))dlsym(h, "hao_metal_device");
+    if (!h) return;
+    suit = (void (*)(void *))dlsym(h, "hao_metal_device");
+    void (*guard)(void *, void *) = (void (*)(void *, void *))dlsym(RTLD_DEFAULT, "hao_identity_set_write_guard");
+    void *begin = dlsym(h, "hao_metal_kernel_begin"), *end = dlsym(h, "hao_metal_kernel_end");
+    if (guard && begin && end) guard(begin, end);
+    __atomic_store_n(&repair, (bool (*)(uintptr_t))dlsym(h, "hao_metal_fault"), __ATOMIC_RELEASE);
+}
+/* from the fault handler (runtime.c): a write to a buffer that has a copy on the card, which may be done again now */
+bool hao_metal_repaired(uint64_t address)
+{
+    bool (*f)(uintptr_t) = __atomic_load_n(&repair, __ATOMIC_ACQUIRE);
+    return f && f((uintptr_t)address);
 }
 static void *shown(void *device)
 {

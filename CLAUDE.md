@@ -71,6 +71,8 @@ translated answer is not, the fault is in `jit*.c` or `x86_emit.c`.
 - Python of an app writes cache files into it and breaks its file list: `-B`, or a copy.
 - Sign outside folders that iCloud syncs (or in one ending in `.nosync`).
 - In Apple's ARM assembler `;` starts a comment.
+- A fault whose signal is blocked hangs its thread for ever, without a word. And macOS writing into a protected page (`read`) does not fault, it fails: new calls of that kind belong into `metal_writes.c`.
+- A graphics driver keeps what you attach to its objects: a texture view attached to its own texture keeps both for ever.
 - Use `hao_realpath`, not `realpath`: locked-in tools may not look at the folders above them.
 
 ## Map of the code
@@ -82,6 +84,7 @@ translated answer is not, the fault is in `jit*.c` or `x86_emit.c`.
 | `runtime/src/runtime.c`, `main.c`, `opts.c` | start, main loop, notes in `crashes.log`, switches |
 | `jit.c`, `jit_fp.inc`, `jit_vf.inc`, `jit_simd.inc`, `x86_emit.c`, `ahead.inc` | translation, registers, floating point where ARM and Intel differ, Intel encoder, translating ahead |
 | `metal_gate.c`, `metal.m` | graphics on cards that are not Apple's (`libhao_metal.dylib`) |
+| `metal_copies.m`, `metal_writes.c`, `metal_hooks.h` | copies of shared buffers in the card's own memory; who writes into them |
 | `a64_interp.c`, `a64_fp.c`, `a64_simd.c` | the interpreter: slow and right, the reference for tests |
 | `macho.c`, `dsc.c`, `sysimage.c` | loading ARM files, Apple's ARM libraries, symbols of macOS's libraries |
 | `bridge.c`, `abi.c`, `interpose.c`, `callbacks.c`, `fnslots.c`, `blocks.c`, `objc.c` | calls in both directions |

@@ -11,9 +11,9 @@ Our own parts are under the MIT licence in `LICENSE`. These are not ours:
 
 ## Graphics on AMD cards: whose knowledge it is
 
-`runtime/src/metal.m` makes Metal programs written for Apple's graphics processors give right results on AMD cards. The file was
-written for this project and holds **no code** of the projects below (ToshLLM's is GPL-3.0-or-later, this repository is MIT). What it
-builds on was found and published by them, and without their work we would not have known where to look:
+`runtime/src/metal.m` and `metal_copies.m` make Metal programs written for Apple's graphics processors give right results on AMD cards. The files were
+written for this project and hold **no code** of the projects below (ToshLLM's is GPL-3.0-or-later, this repository is MIT). What they
+build on was found and published by them, and without their work we would not have known where to look:
 
 - [llama.cpp](https://github.com/ggml-org/llama.cpp), the ggml authors (MIT): the Metal engine that all the others work on, with the
   switch that turns concurrent dispatch off.

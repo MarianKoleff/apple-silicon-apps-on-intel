@@ -30,7 +30,8 @@
 | `vectors.py`, `plain_ops.c`, `floats.c`, `fcmp.c`, `fpmix.c` | single instructions with random and special operands: translated and interpreted, the same answers |
 | `chains.py SEED` | 300 random programs of 6 to 40 instructions on the same registers, with branches and loops, likewise |
 | `fpmodes.py SEED [quiet]` | floating point: every form in nine modes with NaNs, infinities and the smallest numbers, likewise |
-| `metal.m` | graphics on a card that is not Apple's: shaders that read their target, the order of concurrent encoders |
+| `metal.m` | graphics on a card that is not Apple's: shaders that read their target, the order of concurrent encoders, barriers inside one |
+| `metal_copies.m SEED ROUNDS` | copies of shared buffers in the card's memory: random programs in which the card, the program and macOS read and write them, compared with a model |
 | `signal_vectors.c` | a signal handler changes a vector register in the middle of a loop |
 | `branches.c`, `pairs.c` | branches, loops and calls between blocks; pairs of registers |
 | `ahead.sh`, `ahead.py`, `crowd.c` | lists of blocks translated ahead: used, damaged, and what marking them costs threads |
@@ -45,7 +46,7 @@ in an empty home folder, with `fake-ipsw.sh` for the download (26 checks); `test
 Both need `dist/`.
 
 By hand, three at once and more than once: `electron_stress.js` (JavaScript and WebAssembly load for an Electron or Chromium app, sent with `cdp_eval.py`
-over the debugging port), `pictures.js` (pictures, sound, compression: the same checksums with two versions of the translator) and `na.c`. See docs/PERFORMANCE.md.
+over the debugging port), `pictures.js` (pictures, sound, compression: the same checksums with two versions of the translator), `webgl.js` (the same for the graphics card, in the app that `electron_bench.py` makes) and `na.c`. See docs/PERFORMANCE.md.
 
 `tests/updates.sh` (42 checks, 10 seconds) checks how new versions of converted apps are caught, checked and saved: `check_update.m` does what Squirrel, Tauri and Google's installer do, `feed_tool.swift`
 signs files as Sparkle's maker does. It needs `build/kit`, uses a web server on this Mac only and shows no window.
