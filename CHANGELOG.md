@@ -2,11 +2,12 @@
 
 Converter and installer share one version number (`VERSION`). Raise it for every build that leaves this repository.
 
-## 4.1.2 (not released yet)
+## 4.1.2 (2026-12-26)
 
 - **The converter no longer seems to hang at 36 %.** Some apps mark all their files as executable; the converter started a separate check for each of over a thousand texts and pictures, and showed nothing meanwhile. It now reads the first four bytes of each
   file and checks only programs. For an app of 790 MB: 0.1 seconds instead of 16 on a fast iMac, where an old MacBook Pro looked stuck. The programs found are the same.
 - The progress bar follows the size of the programs, not their number.
+- Tried on a second Mac: on the MacBook Pro of 2016 (macOS 26.7.3) a very large SwiftUI app was converted with 4.1.1 and works. It is slow there.
 - Existing apps need no new conversion.
 
 ## 4.1.1 (2026-12-26)

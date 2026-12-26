@@ -1,6 +1,6 @@
 # Continue here
 
-State of 26 December 2026, version 4.1.1. How to work on this, the rules and the map of the code: [../CLAUDE.md](../CLAUDE.md).
+State of 26 December 2026, version 4.1.2. How to work on this, the rules and the map of the code: [../CLAUDE.md](../CLAUDE.md).
 
 ## What is where
 
@@ -18,8 +18,10 @@ State of 26 December 2026, version 4.1.1. How to work on this, the rules and the
 1. **Apps converted before 2.4 have the old file list.** Their helper programs may not get permissions given to the app. `scripts/update-app.sh --seal APP`
    repairs it on a closed app, but macOS then forgets that app's permissions once. Ask first.
 2. **Second Mac, begun:** a MacBook Pro from 2016 (Core i7-6700HQ, macOS 26.7.3, build 25G342, OpenCore Legacy Patcher). 4.1.1 was installed with `install.sh` in Terminal, because "Open Anyway" fails there (docs/KNOWN-FAULTS.md). The ARM libraries of 25G429 work on that build
-   for the test app of the installer. **Not tried yet:** a real app there, the installer's window there, the real 5.8 GB download followed from start to end, a Mac without Command Line Tools.
+   and a very large SwiftUI app was converted there and works, slowly (no measurements). **Not tried yet:** other apps there, the installer's window there, the real 5.8 GB download followed from start to end, a Mac without Command Line Tools.
    **The most useful help from others.**
+   **Older macOS, looked at but not tried:** all that our four libraries import is also in the SDK of macOS 15.4 (compared symbol by symbol), though they are built for 26.0. The tables of the translator already belong to another build than the Macs we use.
+   Open: the ARM libraries are those of 26 and would have to be those of the older system; the Metal and Swift parts; `install.sh` only warns in its log on other versions, and the self-test comes after the 5.8 GB download. Needs an Intel Mac or a second volume with macOS 15.
 3. **Speed, ideas:** each process copies a library's code into memory of its own before checking it; one checked copy for all would save memory and time, but touches the protection above. Two searches of
    a library's code at the start could become one. Callbacks could save fewer registers.
 4. **Programs that still cannot start ARM-only tools:** `make`, `xargs`, `system()`, `popen()` and other makers' Intel programs.
