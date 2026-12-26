@@ -157,7 +157,7 @@ child=""
 
 runtime="$inner/Contents/MacOS/HaoRuntime"
 mkdir -p "$runtime" && cp "$kit/bin/libhao.dylib" "$kit/bin/libhao_identity.dylib" "$runtime/" || die "The translator could not be added to the app."
-[[ -f "$kit/bin/libhao_swift_compat.dylib" ]] && cp "$kit/bin/libhao_swift_compat.dylib" "$runtime/"
+for f in libhao_swift_compat.dylib libhao_metal.dylib; do [[ -f "$kit/bin/$f" ]] && cp "$kit/bin/$f" "$runtime/"; done
 # What the runtime looks up beside itself: the downloaded ARM system libraries
 # (needed by many C++ apps) and this converter, whose prepare-program.sh makes
 # Apple-silicon-only tools that the app brings or downloads later startable.

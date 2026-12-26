@@ -15,6 +15,7 @@ mv "$p/tools/ipsw" "$w/ipsw"; export FAKE_REAL="$w/ipsw"
 install -m 755 "$root/tests/fake-ipsw.sh" "$p/tools/ipsw"
 /usr/bin/plutil -replace ipsw.executable_sha256 -string "$(shasum -a 256 "$p/tools/ipsw" | awk '{print $1}')" "$p/releases/tools-lock.json"
 # validate-guest-cache.sh checks the helper with the same checksum
+/usr/bin/xattr -rw com.apple.quarantine "0083;00000000;Browser;00000000-0000-0000-0000-000000000000" "$app"      # as in an image from the internet
 export HOME="$w/home" INTEL_HAO_PLACES="$w/home/Applications:$w/Utilities"; sup="$HOME/Library/Application Support/Intel-Hao-Xcode27"
 if [[ "${1:-}" == window ]]; then
     codesign --force --deep --sign - "$app" 2>/dev/null
@@ -33,13 +34,14 @@ bash "$p/install.sh" > "$w/log" 2>&1 & pid=$!
 for _ in {1..150}; do [[ $(grep -c '^@B' "$w/log") -ge 2 ]] && break; sleep 0.1; done
 kill -TERM "$pid"; wait "$pid"; sleep 0.5
 check "stopping: finished files are used again" 'keeping dyld_shared_cache_arm64e' "$(cat "$w/log")"
-none  "stopping: nothing runs on"         "$(pgrep -f "$p/")"
+none  "stopping: nothing runs on"         "$(pgrep -f "$p/"; pgrep -f "$sup/")"
 none  "stopping: no lock is left"         "$(ls -d "$sup"/guest-cache/.fetch-*.lock 2>/dev/null)"
 mkdir "$sup/guest-cache/.fetch-25G83-Mac14,8.lock"      # as after a power cut
 r=$(bash "$p/install.sh" 2>&1)
 check "installs"                          '^DONE: Ready' "$r"
 check "shows progress"                    '^@B [0-9]+ 5824684092$' "$r"
 for n in 1 2 3 4; do check "part $n is finished"  "^@D $n " "$r"; done
+none  "nothing installed has the mark of a download" "$(xattr -r "$sup" "$HOME/Applications" 2>/dev/null | grep com.apple.quarantine | head -3)"
 check "the converter is there"            '^[0-9.]+$' "$(plutil -extract CFBundleShortVersionString raw "$HOME/Applications/Apple Silicon App Converter.app/Contents/Info.plist")"
 none  "no unfinished files are left"      "$(find "$sup" -name '.ipsw-*' -o -name 'selftest.*' -o -name .interrupted-partials -o -name .fetch-result)"
 m="$w/Utilities/Apple Silicon App Converter.app"; mkdir "$w/Utilities"; mv "$HOME/Applications/$(basename "$m")" "$m"

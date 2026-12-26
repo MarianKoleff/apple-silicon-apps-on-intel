@@ -23,6 +23,17 @@ Core i9-10910, against 3.4, medians, the same copy of the app with both translat
 
 What the programs wrote was the same byte for byte. An app gets faster over its first few launches, while it learns which code its processes need.
 
+## What 4.1 gained
+
+A 3D app in a copy, against 4.0.1. Billions of processor cycles, because seconds depend on how warm the Mac is. All pictures and simulations were the same bit for bit.
+
+| | 4.0.1 | 4.1 |
+|---|---|---|
+| Path tracing on the processor (2 samples a pixel) | 524 to 550 | 145 to 149 |
+| Rigid bodies | 236 | 222 to 225 |
+| Geometry programs | 90 | 88 |
+| Drawing with the graphics card, a deferred renderer | black | right, 5 to 6 s (first time longer: shaders) |
+
 ## How to measure
 
 1. Copy the app: `cp -Rc /Applications/X.app /tmp/X.app`. Never measure or change the installed one, never open a copy that registers URL schemes or shares its settings with the real app.
@@ -35,6 +46,7 @@ What the programs wrote was the same byte for byte. An app gets faster over its 
        python3 scripts/measure/compare.py MacOS/ffmpeg /tmp/X.app /tmp/before.dylib /tmp/after.dylib -- -i in.mov -f avi %O
 
    `electron_bench.py` makes an app of its own with the Electron of a converted one, for apps that must not be opened as a copy. Programs with the sandbox permission `inherit` cannot be started alone.
+   Long work on all processors: compare cycles (`ri_cycles` of `proc_pid_rusage`), not seconds; `pmset -g therm` shows how far the Mac has slowed down.
 4. Look at every run, not only the median. One slow run in eight was a fault, not noise.
 5. Where does the time go? `scripts/build-profile.sh`, put `build/profile/libhao.dylib` into the copy, start it with stderr in a file, then `scripts/profile-report.py FILE`. It names the
    translator's functions, macOS's and the hot blocks. `HF` lines count processor faults by cause.
@@ -45,6 +57,7 @@ What the programs wrote was the same byte for byte. An app gets faster over its 
 | Check | What it finds |
 |---|---|
 | `tests/vectors.py SEED` | an instruction that gives another answer than the interpreter: every form, random and special operands |
+| `tests/fpmodes.py SEED [quiet]` | floating point in nine modes with NaNs, infinities and the smallest numbers; `quiet` is the usual way, in which the flags are never read |
 | `tests/chains.py SEED` | faults that need several instructions: values kept in registers, branches, loops. Use new seeds, several at once |
 | `scripts/measure/shrink.py FILE CHAIN` | the few instructions of a failing chain that matter |
 | `scripts/coverage.py --try APP` | blocks the encoder rejects, in the code of whole apps (80 million blocks take about two minutes) |

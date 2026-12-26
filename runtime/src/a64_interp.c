@@ -309,6 +309,7 @@ static int sysinsn(hao_cpu *c, uint32_t i)
         if (L) wx(c, rt, a64_fpcr_read(c)); else a64_fpcr_write(c, (uint32_t)rx(c, rt));
         return 0;
     case 0xDA21: /* FPSR 3,3,4,4,1 */
+        c->fpsr_used = 1;
         if (L) wx(c, rt, a64_fpsr_read(c)); else a64_fpsr_write(c, (uint32_t)rx(c, rt));
         return 0;
     case 0xDE82: /* TPIDR_EL0 3,3,13,0,2 */

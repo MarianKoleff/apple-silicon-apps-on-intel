@@ -83,6 +83,21 @@ Tried and dropped
 - More than 16 blocks in a group, and patching a jump the first time it is taken.
 - Counters that all threads raise to know whether anything changed: the counting cost more than the search it saved.
 
+### Speed and graphics, 4.1 (December 2026)
+
+- **Ask which mode the threads run in.** Renderers and physics set "flush to zero" on their threads. All our fast forms were for the default mode, and no test program had ever left it.
+- **Compute first, check the result.** One comparison after the operation replaces several before it. Checks of operands are needed only for flags nobody reads.
+- **Right answers can hide a huge slowdown.** A missing mask sent every operation to the interpreter: all tests passed, one simulation took 85 instead of 11 seconds. Time several kinds of work after each change, not only the one you are improving.
+- **Count processor cycles, not seconds.** Under full load this Mac falls from 3.8 to 2.4 GHz within a second, and to a third after minutes. The same version differed by 40 % in seconds and by 1 % in cycles (`proc_pid_rusage`, `ri_cycles`).
+- **Look at the picture.** A renderer that draws black is fast and reports no error.
+- **A test must be able to fail.** Our first test of barriers on the AMD card showed no fault even without any barrier, because each step used the same place as the one before. With places far apart the fault was there every time.
+- **What others wrote is a lead, not a fact.** "AMD ignores barriers in concurrent encoders" was the common explanation for wrong results. Measured on macOS 26.7: barriers work; what fails is the order between two concurrent encoders, which Metal
+  should keep by itself. So one barrier per encoder is enough and nothing has to run one after the other.
+- **Main memory is far away from a graphics card** (Radeon Pro 5700 XT): 3.7 GB/s in a row and 33 million reads/s here and there, against 31 GB/s and 1,150 million in its own memory; copying there: 9.6 GB/s. Apps that ask `hasUnifiedMemory` keep their data on
+  the card by themselves. Doing it for those that do not would need to know every write of the app into such a buffer; not tried.
+- **A program from the internet is held back when it is started, not when it is copied.** A disk image we make here has no mark, so our own tests never saw it. Tests of an installer must set the mark themselves.
+  Ours then caught the first repair: `ditto --noqtn` keeps the mark on macOS 26, `cp` too; only `xattr -d` removes it.
+
 ## Keeping translations between starts (tried on 2026-12-22, branch `keep-translations`)
 
 - It works technically: a list of the blocks that ran, in order, gives a cache of 150 MB for Electron in 4 seconds. The whole library would be
@@ -256,5 +271,7 @@ frameworks do not pass the translator's traps; only `__interpose` in `libhao_ide
 - `NullMoth`'s ahead-of-time translator (part of Intel-Hao-Xcode27): makes separate Intel programs, not a cache Hao can
   use. Do not mix them.
 - `lythka/hao` puts a whole macOS 27 on one 2012 MacBook Pro model. It is no route for other Macs.
+- **Path tracing on an AMD card** by showing the app the card as one of Apple's. The whole source compiles in 13 s, small programs in a moment, the middle ones in 35 to 135 s. The largest was not done after 15 minutes, and the
+  compilers held 68 GB together (34 the largest). Real function calls instead of copies (`noinline` everywhere) change nothing: 36 and 38 s against 35. The compiler is part of macOS; stopped there, never saw a picture.
 - Generating Hao's system tables for our own macOS build: the generator is not public. The runtime falls back for rows
   that do not match, which has been enough so far.

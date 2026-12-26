@@ -27,6 +27,7 @@ expect() { later check "$@"; }
 arm features clang -O1 -march=armv8.5-a+crypto+sha3+fp16+fp16fml "$t/features.c"
 arm plain_ops clang -O1 "$t/plain_ops.c"; clang -arch x86_64 -O2 -w -I"$root/runtime/include" "$t/sysimage.c" "$root/runtime/src/sysimage.c" -framework AppKit -o sysimage
 for k in 1 2 $((RANDOM + 3)); do "$clt/usr/bin/python3" "$t/chains.py" $k > chains_$k.c && arm chains_$k clang -O1 -march=armv8.2-a+fp16 chains_$k.c & done
+for k in noisy quiet; do a=($RANDOM); [[ $k == quiet ]] && a+=(quiet); "$clt/usr/bin/python3" "$t/fpmodes.py" ${a[@]} > fpmodes_$k.c && arm fpmodes_$k clang -O1 fpmodes_$k.c & done
 "$clt/usr/bin/python3" "$t/vectors.py" 1 > vectors.c; arm vectors clang -O1 -march=armv8.2-a+crc vectors.c; arm signal_vectors clang -O1 "$t/signal_vectors.c"
 arm libno_table.dylib clang -O1 -DLIB -dynamiclib -Wl,-no_function_starts "$t/no_table.c" -framework CoreFoundation -install_name @loader_path/libno_table.dylib; strip -x libno_table.dylib 2>/dev/null; codesign -f -s - libno_table.dylib 2>/dev/null
 arm libwhole.dylib clang -O1 -DLIB -dynamiclib "$t/damaged.c"; arm damaged clang -O1 "$t/damaged.c"
@@ -48,6 +49,7 @@ for k in 1 2; do "$clt/usr/bin/python3" "$t/callbacks.py" $k 150 > callbacks_$k.
 clang -w -O1 -fobjc-arc -arch x86_64 callbacks_$k.m -framework Foundation -o callbacks_${k}_native && ./callbacks_${k}_native > callbacks_$k.native; done) &
 (arm zone clang -O1 -fobjc-arc "$t/zone.m" -framework Foundation; arm zone2 clang -O1 -fobjc-arc "$t/zone2.m" -framework Foundation
 arm zone_speed clang -O1 -fobjc-arc "$t/zone_speed.m" -framework Foundation
+arm metal clang -O1 -fobjc-arc "$t/metal.m" -framework Foundation -framework Metal; mv metal metal.plain
 arm video_quality clang -O1 "$t/video_quality.m" -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 arm cxx clang++ -std=c++17 -O1 "$t/cxx.cpp"
 arm lib.dylib clang++ -std=c++17 -O1 -dynamiclib "$t/sandbox_lib.cpp"; arm sandbox clang -O1 "$t/sandbox_main.c" -lsandbox) &
@@ -76,7 +78,7 @@ for f in async_values key_paths decode_optional; do (  # each also as Intel, for
 wait
 # At most four at a time; results are printed in this order when all have ended
 room() { while (( $(jobs -rp | wc -l) >= 4 )); do sleep 0.05; done; }
-mkdir -p HaoRuntime; for f in floats fcmp fpmix plain_ops vectors chains_*[0-9]; do cp $f $f.plain; done
+mkdir -p HaoRuntime; for f in floats fcmp fpmix plain_ops vectors fpmodes_noisy fpmodes_quiet chains_*[0-9]; do cp $f $f.plain; done
 for f in j2 race churn announce mt al page_size pairs branches floats fcmp fpmix plain_ops lockdown signal_vectors no_table damaged pointers callbacks_1 callbacks_2 zone zone2 zone_speed video_quality many_types many_key_paths async_long_O async_long_Onone deep_stack ring_O ring_Onone types_in_setup {enum_optionals,optionals_through}_{O,Onone} struct_results fork_run fork_exec spawn segments divert cxx sandbox float_literal dates async_values key_paths decode_optional missing_values machine features go_tasks go_stripped; do
     [[ $f == go_* && ! -f $f ]] && continue
     room; (prepare $f; touch $f.ready) &
@@ -95,11 +97,19 @@ expect "pairs of registers are written in whole halves"    'pairs: 5120000 read,
 # translated and worked out in C, one instruction after the other: the same
 both() { local n=$1; shift; perl -e 'alarm 60; exec @ARGV' "$kit/bin/hao" "$@" > both.$1.a 2>/dev/null; HAO_INTERP=1 perl -e 'alarm 150; exec @ARGV' "$kit/bin/hao" "$@" > both.$1.b 2>/dev/null
     if [[ $(wc -c < both.$1.a) -ge 100 ]] && cmp -s both.$1.a both.$1.b; then echo "ok    $n"; else echo "FAIL  $n"; diff both.$1.a both.$1.b | head -5; fi; }
+# A graphics processor that is not Apple's: libhao_metal.dylib must repair what macOS alone gets wrong on it (metal.m)
+graphics() { local o; o=$(perl -e 'alarm 60; exec @ARGV' "$kit/bin/hao" ./metal.plain 2>&1)
+    [[ "$o" == "no graphics processor" ]] && { echo "ok    graphics: none in this Mac"; return; }
+    if [[ "$o" == $'0.75 1.25 0.339844 0\n0.75 1.25 0.350098 1\n0.75 1.25 0.359863 0\nchain 0: 0 wrong\nchain 1: 0 wrong\nchain 2: 0 wrong\nchain 3: 0 wrong' ]]
+    then echo "ok    graphics: shaders that read their target; the order of concurrent encoders"; else echo "FAIL  graphics"; head -8 <<<"$o"; fi; }
 later both "fused multiply-add and conversions in every rounding mode" floats.plain
 later both "floating point comparisons and their branches"  fcmp.plain
 later both "random floating point programs"                 fpmix.plain 3000 $RANDOM
 later both "SHA, ordered loads, flags"                      plain_ops.plain
 later both "vector instructions, every form"                vectors.plain
+later both "floating point: every form, mode and odd number"  fpmodes_noisy.plain
+later both "the same in a program that never reads the flags" fpmodes_quiet.plain
+later graphics
 for f in chains_*.plain; do later both "random chains on the same vector registers (${f//[!0-9]/})" $f; done
 expect "a signal handler changes a vector register"        '^signal vectors ok 1500' 40 ./signal_vectors
 expect "a signed library loads"                            '^taken 1 of 1' 20 ./damaged ./libwhole.dylib

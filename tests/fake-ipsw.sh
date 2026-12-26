@@ -3,6 +3,8 @@
 #   FAKE_REAL   the real ipsw     FAKE_FROM  the library folder to copy
 #   FAKE_SLOW   1: at about 100 MB/s, to look at the progress; otherwise as quick copies
 #   FAKE_FAIL   1: fails after the first two files
+# With the mark of a download macOS holds a program back until somebody answers a question: here it fails.
+/usr/bin/xattr -p com.apple.quarantine "$0" >/dev/null 2>&1 && { echo "held back by macOS: $0" >&2; exit 1; }
 case "$1 $2" in
     "download ipsw") echo "https://updates.cdn-apple.com/not-a-real-download.ipsw"; exit 0 ;;
     "extract --remote") ;;

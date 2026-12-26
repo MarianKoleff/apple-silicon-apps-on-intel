@@ -12,7 +12,7 @@ for app in "$@"; do
     app="${app%/}"; rt="$app/Contents/MacOS/HaoRuntime"; ok=1
     [[ -f "$rt/libhao.dylib" && -L "$rt/converter" ]] || { echo "$app: not a converted app"; bad=1; continue; }
     if /bin/ps -axo comm= | /usr/bin/grep -F "$app/Contents/" >/dev/null; then echo "$app: is open, quit it first"; bad=1; continue; fi
-    for f in libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib; do
+    for f in libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib libhao_metal.dylib; do
         [[ -f "$kit/bin/$f" ]] || continue
         cp "$kit/bin/$f" "$rt/.new" && mv -f "$rt/.new" "$rt/$f" || ok=0
     done

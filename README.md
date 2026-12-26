@@ -13,13 +13,14 @@ drag such an app into the converter's window, and it makes a copy that starts li
 
 - [Hao](https://github.com/lythka/hao-runtime) by lythka (MIT): the translator that turns ARM code into Intel code while an app runs, the way Rosetta does it in the other direction.
 - [Intel-Hao-Xcode27](https://github.com/tarekwasfy01/Intel-Hao-Xcode27---Xcode-27-on-Intel-MacOS-26) by Tarek Wasfy (MIT): showed Hao running Xcode 27 on Intel Macs, and is where this work started.
+- For graphics on AMD cards, the findings of [llama.cpp](https://github.com/ggml-org/llama.cpp) (the ggml authors), [iRon-Llama](https://github.com/Basten7/iRon-Llama-RC1) (Basten7), [ToshLLM](https://github.com/engeldlgado/toshllm) (Engelbert Delgado, with Chris Hafey) and [DigUp](https://github.com/ARahim3/DigUp) (Abdur Rahim). Their knowledge, not their code: [NOTICE.md](NOTICE.md) says what came from whom.
 - Ours: the converter and installer, and about 8,000 lines in the translator for ordinary apps: code generated at run time (JavaScript engines), Swift, sandboxed apps, helper tools, updates, and speed.
 
 It is developed with Claude Code. **To continue with it, open this folder in Claude Code: [CLAUDE.md](CLAUDE.md) is the briefing** and is read automatically. It is just as useful for people.
 
 ## Status
 
-Works in daily use on one Mac: iMac20,2 (Core i9-10910), macOS 26.7.4 (25G429), with an Electron app, a Chromium browser, a Tauri app, a sandboxed video converter and a very large SwiftUI app.
+Works in daily use on one Mac: iMac20,2 (Core i9-10910), macOS 26.7.4 (25G429), with an Electron app, a Chromium browser, a Tauri app, a sandboxed video converter a very large SwiftUI app and a 3D app.
 **Not yet tried on a second Mac or another macOS version;** reports are welcome. What still does not work: [docs/KNOWN-FAULTS.md](docs/KNOWN-FAULTS.md), "Limits". Changes: [CHANGELOG.md](CHANGELOG.md).
 
 Good to know before you convert an app:

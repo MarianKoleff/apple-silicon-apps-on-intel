@@ -62,7 +62,7 @@
 /* v10 binds generated code to the hao_cpu layout containing rt_fused.
  * v9 identifies the separate mapped Mach-O wrapper, whose embedded cache
  * must independently pass this format and generator check. */
-#define HAO_AOT_VERSION 11
+#define HAO_AOT_VERSION 12
 #define HAO_AOT_MAX_FILE (1024ull << 20)
 
 /* What code_id holds. */

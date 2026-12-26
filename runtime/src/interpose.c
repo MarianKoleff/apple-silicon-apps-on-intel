@@ -1485,6 +1485,7 @@ static const struct {
     {hao_gss_interpose, hao_gss_interpose_names},
     {hao_libm_interpose, hao_libm_interpose_names},
     {hao_ioreg_interpose, hao_ioreg_interpose_names},
+    {hao_metal_interpose, hao_metal_interpose_names},         /* LOCAL ADDITION */
     {hao_hostcpu_interpose, hao_hostcpu_interpose_names},
     {hao_pagesize_interpose, hao_pagesize_interpose_names},   /* LOCAL ADDITION */
     {hao_machthread_interpose, hao_machthread_interpose_names},

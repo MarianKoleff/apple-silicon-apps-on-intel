@@ -30,7 +30,7 @@ These hold unless the person you work for decides otherwise in plain words, know
 4. **No translated code is kept in the home folder** between starts, for the same reason. The `ahead` lists hold only places in libraries.
 5. **Never test on the installed app.** Copy it (`cp -Rc`), measure the copy, unregister it afterwards (`lsregister -u`). A copy can still take over links and sign-ins of the real app: say so before you open one with a window.
 6. **Memory is exact at every instruction.** A signal or fault can come anywhere, so ARM registers and memory must be right there. All tricks with registers keep this promise.
-7. No Apple software and no converted app in this repository. No names of single apps, people, accounts or home folders in code, notes or commit messages; say "an Electron app".
+7. No Apple software, no converted app and no GPL code in this repository; credit whoever found something out (NOTICE.md). No names of single apps, people, accounts or home folders in code, notes or commit messages; say "an Electron app".
 8. It is somebody's Mac: ask before stopping their programs, downloading, or installing; do not answer macOS's permission questions for them; remove your test files, builds and crash reports when done.
 
 ## An app does not work
@@ -55,7 +55,7 @@ Useful reflexes: a register that should hold an object and holds 1, 2 or 9 is Sw
 
 ## Changing translated code safely
 
-`jit.c` is where one wrong line gives a wrong number once a day. After every change there: `tests/run.sh`, then `tests/chains.py` and `tests/vectors.py` with **new** seeds, several at once, then `scripts/coverage.py --try` on whole
+`jit.c` is where one wrong line gives a wrong number once a day. After every change there: `tests/run.sh`, then `tests/chains.py`, `tests/vectors.py` and `tests/fpmodes.py` with **new** seeds, several at once, then `scripts/coverage.py --try` on whole
 apps, then the load test, three copies side by side. A failing chain is cut down by `scripts/measure/shrink.py`. The full table is in PERFORMANCE.md. `HAO_INTERP=1` runs a test program without translated code: if that is right and the
 translated answer is not, the fault is in `jit*.c` or `x86_emit.c`.
 
@@ -66,6 +66,7 @@ translated answer is not, the fault is in `jit*.c` or `x86_emit.c`.
 - Never let many threads write the same byte in translated code. Read first, write once.
 - macOS remembers one signer per file: the Intel part is registered first (`hao_codesig_intel_first`).
 - Signed apps ignore the `HAO_...` switches on purpose. Use a build of your own in a copy.
+- Seconds lie on a warm Mac: compare processor cycles for long work. And look at what an app draws; black is fast.
 - A test that ran 0 rounds also reports no error, and a copy that failed leaves the old version to be measured.
 - Python of an app writes cache files into it and breaks its file list: `-B`, or a copy.
 - Sign outside folders that iCloud syncs (or in one ending in `.nosync`).
@@ -79,7 +80,8 @@ translated answer is not, the fault is in `jit*.c` or `x86_emit.c`.
 | `converter/` | `prepare-app.sh` (the conversion), `ConverterApp.swift` (window), `seal.py` (the app's file list), `launch-info.py`, `prepare-program.sh` (tools an app starts), `AppUpdateSaver.swift` and `guard-updates.sh` (new versions) |
 | `installer/` | `InstallerApp.swift`, `install.sh`, `payload/scripts` (download of Apple's libraries) |
 | `runtime/src/runtime.c`, `main.c`, `opts.c` | start, main loop, notes in `crashes.log`, switches |
-| `jit.c`, `jit_fp.inc`, `jit_simd.inc`, `x86_emit.c`, `ahead.inc` | translation, registers, Intel encoder, translating ahead |
+| `jit.c`, `jit_fp.inc`, `jit_vf.inc`, `jit_simd.inc`, `x86_emit.c`, `ahead.inc` | translation, registers, floating point where ARM and Intel differ, Intel encoder, translating ahead |
+| `metal_gate.c`, `metal.m` | graphics on cards that are not Apple's (`libhao_metal.dylib`) |
 | `a64_interp.c`, `a64_fp.c`, `a64_simd.c` | the interpreter: slow and right, the reference for tests |
 | `macho.c`, `dsc.c`, `sysimage.c` | loading ARM files, Apple's ARM libraries, symbols of macOS's libraries |
 | `bridge.c`, `abi.c`, `interpose.c`, `callbacks.c`, `fnslots.c`, `blocks.c`, `objc.c` | calls in both directions |

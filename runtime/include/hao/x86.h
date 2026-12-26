@@ -106,6 +106,8 @@ void xren_trim(xbuf *b, uint32_t live);             /* ... but those of these na
 void xren_place(xbuf *b, const int8_t map[16]);     /* names are here, with nothing known; frozen */
 bool xren_const(xbuf *b, int x, uint64_t v, bool both);     /* x = a constant some register has; false: none */
 void xren_is_const(xbuf *b, int x, uint64_t v, bool both);
+int xren_at(xbuf *b, int v);                        /* the register name v is in */
+int xren_spare(xbuf *b, int v);                     /* name v gets a register nothing is known of: which */
 size_t x_label(xbuf *b, bool constants);            /* xb_len, for a place that is jumped back to; constants: rax is free there, and every
                                                      * name that has what a V register has still has that at each jump back (no loop) */
 void x_back(xbuf *b, size_t label);                 /* before the jump to one */
@@ -216,6 +218,10 @@ size_t x_jrcxz8(xbuf *b);            /* jrcxz rel8: jump if rcx == 0, flags unto
 void x_mfence(xbuf *b);
 void x_stmxcsr(xbuf *b, xmem m);     /* MXCSR to m32 (EFLAGS untouched) */
 void x_ldmxcsr(xbuf *b, xmem m);     /* MXCSR from m32 */
+void x_vex_rrm(xbuf *b, int pp, uint8_t op, int dst, int a, xmem m);
+void x_vex_shift(xbuf *b, uint8_t op, int digit, int dst, int src, uint8_t imm);
+void x_vex_blend(xbuf *b, bool dbl, int dst, int a, int s, int m);
+void x_vex_rrri(xbuf *b, int pp, uint8_t op, int dst, int a, int s, uint8_t imm);
 void x_vex_rrr(xbuf *b, int pp, uint8_t op, int dst, int a, int s);   /* LOCAL: VEX.128.0F: dst = a op s; pp 0 none, 1 66, 2 F3, 3 F2 */
 void x_vzeroupper(xbuf *b);          /* VEX: only where AVX state is enabled */
 void x_fnstcw(xbuf *b, xmem m);      /* x87 control word to m16 */

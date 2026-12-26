@@ -17,12 +17,12 @@ installer="Install Apple Silicon Apps on Intel Mac.app"
 b="$root/build/runtime"; mkdir -p "$b"
 make -C "$root/runtime" -j"$(sysctl -n hw.physicalcpu)" B="$b" MACOS_MIN=26.0 ALLOW_SIGNED_GUEST_ROOT_WITH_LV=1 \
     QUARANTINE_UNCERTIFIED_SWIFT_STORAGE=1 XCODE27_SETTINGS_NIL_RING=1 XCODE27_IBTOOL_COMPAT=1 \
-    "$b/libhao.dylib" "$b/libhao_identity.dylib" "$b/libhao_swift_compat.dylib" "$b/libhao_shell.dylib" "$b/hao" "$b/hao-stub" "$b/front/stub.o" \
+    "$b/libhao.dylib" "$b/libhao_identity.dylib" "$b/libhao_swift_compat.dylib" "$b/libhao_shell.dylib" "$b/libhao_metal.dylib" "$b/hao" "$b/hao-stub" "$b/front/stub.o" \
     > "$root/build/make.log" 2>&1 || { tail -20 "$root/build/make.log"; exit 1; }
 
 # --- kit
 kit="$root/build/kit"; rm -rf "${kit:?}"; mkdir -p "$kit/bin/front" "$kit/tools"
-cp "$b/libhao.dylib" "$b/libhao_identity.dylib" "$b/libhao_swift_compat.dylib" "$b/libhao_shell.dylib" "$b/hao" "$b/hao-stub" "$kit/bin/"
+cp "$b/libhao.dylib" "$b/libhao_identity.dylib" "$b/libhao_swift_compat.dylib" "$b/libhao_metal.dylib" "$b/libhao_shell.dylib" "$b/hao" "$b/hao-stub" "$kit/bin/"
 strip -S "$kit/bin/libhao.dylib" 2>/dev/null; codesign -s - -f "$kit/bin/libhao.dylib" 2>/dev/null   # names this Mac's folders; build/runtime keeps the lines for atos
 cp "$b/front/stub.o" "$kit/bin/front/"
 for f in hao-embed hao_codesig.py hao_fat.py hao_macho.py hao_root.py stub_identity_gate.py; do cp "$root/runtime/tools/$f" "$kit/tools/"; done

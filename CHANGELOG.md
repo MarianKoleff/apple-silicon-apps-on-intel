@@ -2,6 +2,23 @@
 
 Converter and installer share one version number (`VERSION`). Raise it for every build that leaves this repository.
 
+## 4.1 (2026-12-26)
+
+- **Floating point in vectors is translated natively in every mode.** Programs that render or simulate run their threads with "flush to zero" on (`FPCR.FZ`). Every vector operation of such a thread went through the slow, exact way, about a
+  hundred times slower. Now the Intel instruction runs first and only its result is checked; what ARM would answer differently (NaNs, the smallest numbers, the order of signs) is repaired behind the block
+  (`runtime/src/jit_vf.inc`). A path tracer needs about a quarter of the processor cycles (524 to 145 billion in the test, measured by seconds up to ten times faster), with the same picture bit for bit. Simulations gain 2 to 10 %.
+- **Graphics on AMD cards** (`runtime/src/metal.m`, a library of its own, `libhao_metal.dylib`, loaded only when an app asks for a graphics processor that is not Apple's):
+  - Shaders that read the target they draw into (`[[color(n)]]` as an input) always got 0 on these cards; a deferred renderer gave black pictures. They now read it as a texture behind a barrier.
+  - One concurrent compute encoder after another: AMD's driver drops the order Metal promises, and results are silently wrong. A barrier at the start of each brings it back, at no measurable cost.
+  - Textures in tile memory, which these cards do not have, become ordinary ones.
+  - Built on what llama.cpp, iRon-Llama, ToshLLM and DigUp found out: [NOTICE.md](NOTICE.md).
+- **The installer from the internet no longer waits for ever.** Opened from a downloaded image, it started its download helper straight from there. macOS holds back a program with the mark of a download until somebody answers a question that
+  does not name the installer; the window only said "working". Its script for checking the download was held back the same way. The helper is now copied first and its checksum compared, and scripts of the image are only read. If nothing arrives for a while, the window says so.
+- New tests: `fpmodes.py` (every floating point form in nine modes with odd numbers, with and without use of the flags), `metal.m`; `installer.sh` now runs with the mark of a download.
+- Tried before release: the finished image, marked as downloaded, installed to the end in an empty home folder; the four test suites (177 checks); 12 new random seeds; every block of three large apps; two rounds of three
+  Electron apps under load. Not tried: another Mac, another graphics card, a Mac without Command Line Tools.
+- Found with a 3D app. Existing apps need no new conversion.
+
 ## 4.0.1 (2026-12-26)
 
 - **Tools that an app locks in start again.** Apps with AI agents start their tools (Python, FFmpeg) through macOS's `sandbox-exec` with strict rules of their own: "deny everything but these folders". Those rules

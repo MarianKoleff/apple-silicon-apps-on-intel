@@ -30,8 +30,9 @@ ahead="$HOME/Library/Application Support/Intel-Hao-Xcode27/ahead"
 [[ -d "$store" ]] || exit $bad
 while IFS= read -r -d '' rt; do
     new=0
-    for f in libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib; do
-        [[ -f "$bin/$f" && -f "$rt/$f" && ! -L "$rt/$f" ]] && ! /usr/bin/cmp -s "$bin/$f" "$rt/$f" || continue
+    [[ -f "$rt/libhao.dylib" ]] || continue
+    for f in libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib libhao_metal.dylib; do
+        [[ -f "$bin/$f" && ! -L "$rt/$f" ]] && ! /usr/bin/cmp -s "$bin/$f" "$rt/$f" || continue
         if cp "$bin/$f" "$rt/.new-$$" && mv -f "$rt/.new-$$" "$rt/$f"; then new=1; else bad=1; rm -f "$rt/.new-$$"; fi
     done
     n=$((n + new))

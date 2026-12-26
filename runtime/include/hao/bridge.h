@@ -339,6 +339,8 @@ void hao_gss_interpose_names(hao_name_fn cb, void *ctx);
 void hao_libm_interpose_names(hao_name_fn cb, void *ctx);
 bool hao_ioreg_interpose(const char *name, uint64_t *addr);
 void hao_ioreg_interpose_names(hao_name_fn cb, void *ctx);
+bool hao_metal_interpose(const char *name, uint64_t *addr);     /* LOCAL: metal_gate.c */
+void hao_metal_interpose_names(hao_name_fn cb, void *ctx);
 bool hao_hostcpu_interpose(const char *name, uint64_t *addr);   /* hostcpu.c: an arm64e host for guests */
 void hao_hostcpu_interpose_names(hao_name_fn cb, void *ctx);
 bool hao_hostcpu_real(void);                                   /* the guest is told the machine's own processor */

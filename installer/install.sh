@@ -27,6 +27,8 @@ at=$(/bin/bash "$payload/where.sh"); [[ -n "$at" ]] && converter="$at"
 clt=/Library/Developer/CommandLineTools
 libraries_bytes=5824684092           # the ARM system libraries pinned in releases/prebuilt-tahoe.json
 
+# A part of this installer, without the mark of a download that the image had (ditto --noqtn alone keeps it on macOS 26).
+own_copy() { /usr/bin/ditto --noqtn "$1" "$2" && { /usr/bin/xattr -dr com.apple.quarantine "$2" 2>/dev/null; ! /usr/bin/xattr -r "$2" 2>/dev/null | /usr/bin/grep -q com.apple.quarantine; }; }
 step() { printf '@S %s %s\n' "$1" "$2"; }
 part_done() { printf '@D %s %s\n' "$1" "$2"; }
 finish() { # CODE TEXT
@@ -34,9 +36,9 @@ finish() { # CODE TEXT
     exit "$1"
 }
 # Long commands run in the background with wait, so that Cancel stops at once, with everything they started.
-child=""; try=""
+child=""; try=""; helper=""
 kill_tree() { local c; for c in $(/usr/bin/pgrep -P "$1"); do kill_tree "$c"; done; kill "$1" 2>/dev/null; }
-trap '[[ -n "$child" ]] && kill_tree "$child"; [[ -n "$try" ]] && rm -rf "${try:?}"' EXIT
+trap '[[ -n "$child" ]] && kill_tree "$child"; [[ -n "$try" ]] && rm -rf "${try:?}"; [[ -n "$helper" ]] && rm -f "$helper"' EXIT
 trap 'exit 130' INT TERM HUP
 
 # ---------------------------------------------------------------- checks
@@ -119,7 +121,7 @@ res="$converter/Contents/Resources"
 /bin/bash "$res/keep-copy.sh" || finish 73 "Cannot copy the converter's parts to your Library folder."
 /bin/bash "$res/update-tools.sh" "$res/kit/bin" || echo "WARNING: some tools of converted apps keep an older translator."
 # The original command-line runner, for Terminal use.
-rm -rf "$support/hao-cli"; mkdir -p "$support/hao-cli" && /usr/bin/ditto --noqtn "$payload/kit/bin" "$support/hao-cli" ||
+rm -rf "$support/hao-cli"; mkdir -p "$support/hao-cli" && own_copy "$payload/kit/bin" "$support/hao-cli" ||
     finish 73 "Cannot install the hao command."
 echo "Installed: $converter"
 echo "Installed: $support/hao-cli/hao"
@@ -135,14 +137,20 @@ else
     /usr/bin/pgrep -f "$payload/scripts/fetch-guest-cache.sh" >/dev/null || rmdir "$support/guest-cache"/.fetch-*.lock 2>/dev/null
     step 3 "Asking Apple for the download"
     out="$support/.fetch-result"
-    INTEL_HAO_IPSW="$payload/tools/ipsw" /bin/bash "$payload/scripts/fetch-guest-cache.sh" \
+    # Like all other parts it is copied before it is used. In an image from the internet it carries the mark of a download, and macOS
+    # holds such a program back until somebody answers a question that does not name this installer: it looked like working for ever.
+    # fetch-guest-cache.sh compares its SHA-256 before the first use.
+    helper="$support/.ipsw"
+    own_copy "$payload/tools/ipsw" "$helper" && chmod 755 "$helper" || finish 73 "Cannot copy the download helper to your Library folder."
+    INTEL_HAO_IPSW="$helper" /bin/bash "$payload/scripts/fetch-guest-cache.sh" \
         "$payload/releases/prebuilt-tahoe.json" "$support/guest-cache" > "$out" & child=$!
-    got=0; last=0; checking=0
+    got=0; last=0; checking=0; still=0
     while kill -0 "$child" 2>/dev/null; do
         sleep 1
         got=$(/usr/bin/du -skc "$support/guest-cache"/*__* 2>/dev/null | /usr/bin/awk 'END {printf "%.0f", $1 * 1024}'); got=${got:-0}
         [[ $last == 0 && $got -gt 0 ]] && step 3 "Downloading from Apple"
-        [[ $got != "$last" ]] && echo "@B $got $libraries_bytes"
+        if [[ $got != "$last" ]]; then echo "@B $got $libraries_bytes"; [[ $still -ge 90 ]] && step 3 "Downloading from Apple"; still=0; else still=$((still + 1)); fi
+        [[ $still == 90 && $checking == 0 ]] && step 3 "Nothing has arrived for a while. Is there a window from macOS behind this one, or no internet connection?"
         last=$got
         if [[ $checking == 0 && $got -ge $libraries_bytes ]]; then step 3 "Checking the download"; checking=1; fi
     done
@@ -163,7 +171,8 @@ part_done 3 "$libraries"
 step 4 "Converting and starting a small Apple silicon app"
 rm -f /tmp/helloarm.out
 try=$(/usr/bin/mktemp -d "$support/selftest.XXXXXX") || finish 73 "Cannot create a folder in your Library folder."
-test_out=$(/bin/bash "$res/prepare-app.sh" --out "$try" "$payload/selftest/HelloArm.app" 2>&1)
+own_copy "$payload/selftest/HelloArm.app" "$try/original/HelloArm.app" || finish 73 "Cannot copy the test app."
+test_out=$(/bin/bash "$res/prepare-app.sh" --out "$try" "$try/original/HelloArm.app" 2>&1)
 echo "$test_out" | /usr/bin/tail -n 4 | /usr/bin/sed "s/^/    /"      # indented: its DONE is not ours
 [[ "$test_out" == *"DONE: "* ]] || finish 76 "The converter could not prepare the test app on this Mac."
 "$try/HelloArm.app/Contents/MacOS/HelloArm" quit >/dev/null 2>&1 &

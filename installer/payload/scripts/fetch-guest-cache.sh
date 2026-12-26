@@ -37,10 +37,11 @@ lock="$dest/.fetch-$build-$device.lock"
 mkdir "$lock" 2>/dev/null || { echo "A guest-cache fetch is already running: $lock" >&2; exit 75; }
 trap 'rmdir "$lock" 2>/dev/null || true' EXIT
 cache_root="$dest/${build}__${device}"
+# Scripts of the image are read by bash, never started themselves: with the mark of a download macOS would hold them back (install.sh, own_copy).
 cache="$cache_root/System/Library/dyld/dyld_shared_cache_$arch"
 complete="$cache_root/.intel-hao-cache-complete"
 if [[ -r "$cache" ]] && ! find "$cache_root" -type f -name '.ipsw-*.tmp' -print -quit | /usr/bin/grep -q .; then
-    if INTEL_HAO_IPSW="$ipsw" "$root/scripts/validate-guest-cache.sh" "$cache" "$manifest" >/dev/null 2>&1; then
+    if INTEL_HAO_IPSW="$ipsw" /bin/bash "$root/scripts/validate-guest-cache.sh" "$cache" "$manifest" >/dev/null 2>&1; then
         printf '%s %s %s\n' "$build" "$device" "$arch" > "$complete"
         echo "Verified guest cache already exists: $cache_root" >&2
         printf '%s\n' "$cache_root/System/Library/dyld"
@@ -69,7 +70,7 @@ pattern='^/System/Library/(dyld/dyld_shared_cache_arm64e(\..*)?|Caches/com\.appl
 "$ipsw" extract --remote --files --ranged --ranged-dmg sys --device "$device" \
     --pattern "$pattern" --output "$dest" "$url" >&2
 [[ -r "$cache" ]] || { echo "Remote extraction completed without the expected cache." >&2; exit 65; }
-INTEL_HAO_IPSW="$ipsw" "$root/scripts/validate-guest-cache.sh" "$cache" "$manifest" >&2
+INTEL_HAO_IPSW="$ipsw" /bin/bash "$root/scripts/validate-guest-cache.sh" "$cache" "$manifest" >&2
 if find "$cache_root" -type f -name '.ipsw-*.tmp' -print -quit | /usr/bin/grep -q .; then
     echo "A partial ipsw temporary file remains; cache is not marked complete." >&2
     exit 65

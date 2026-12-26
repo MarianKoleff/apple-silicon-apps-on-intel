@@ -262,6 +262,11 @@ signature this process has just checked; a wrong or changed list can only cost t
 Fused multiply-add in every rounding mode (the processor's own where it has one), JavaScript's conversion to integers, SHA-1 and SHA-256, CRC, ordered loads and stores, structure loads, saturating and
 widening vector operations. What is still missing goes to the interpreter and shows in `scripts/coverage.py`.
 
+### Floating point as ARM does it (`jit_vf.inc`, 4.1)
+ARM and Intel agree on nearly every result, but not on NaNs, on numbers at the edge of the smallest ones when "flush to zero" is on, and on flags. The Intel instruction runs first; one comparison of the result asks whether it
+can be one of the doubtful ones. Only then a part behind the block works it out: a NaN natively, the rest in the interpreter. Constants for the checks of single numbers come from memory (`hao_cpu.fpk`), those for vectors from
+registers. The exact flags for flushed operands (`FPSR.IDC`) cost a check of every operand, so they are kept only from the moment a thread first reads or sets the flags (`fpsr_used`). Known deviation: that first look can miss an earlier `IDC`.
+
 ### Calls between the app and macOS (`bridge.c`, `callbacks.c`, `fnslots.c`, `objc.c`)
 Each place in the app that calls macOS remembers what it found out about the function. Arguments are searched for callbacks only where the function can take one. Callbacks without structures or many arguments have a short
 way in. Functions of libraries without a list of functions (`LC_FUNCTION_STARTS`) are recognised by how they begin and by who calls them.
@@ -269,6 +274,15 @@ way in. Functions of libraries without a list of functions (`LC_FUNCTION_STARTS`
 ### Loading (`libval.c`, `sysimage.c`, `parallel.c`, `swiftmeta.c`)
 Signatures of libraries are checked as before, every page, now eight pages at a time and on several threads (`tests/damaged.c`: one changed bit is found). Names and addresses in macOS's own libraries come from
 tables made once per process. Swift's type tables are sorted by number instead of by comparison.
+
+### Graphics processors that are not Apple's (`metal_gate.c`, `metal.m`, 4.1)
+The functions that hand an app a graphics processor go through `metal_gate.c`. If it is not one of Apple's, `libhao_metal.dylib` is loaded (it brings Foundation and Metal, so not every tool should have it) and replaces some methods
+of the driver's classes, once per class:
+- **Libraries from source:** a fragment parameter or structure member with `[[color(n)]]` becomes a texture (slot 127 - n) read at the pixel's place. Only functions that do this are changed. Their pipelines get the targets of the render pass
+  bound, and each draw waits for the one before (`MTLBarrierScopeRenderTargets`).
+- **Concurrent compute encoders** start with a barrier for buffers and textures.
+- **Memoryless textures** become private ones; targets made after such a library may be read by shaders.
+An app that never does this pays for one test of a counter per draw. `tests/metal.m` shows each fault natively and its repair.
 
 ### Two signatures in one file (`libval.c`, `hao_codesig_intel_first`)
 macOS keeps the signatures of a file in memory and accepts only one signer. Before the translator registers an ARM part, it registers the Intel part of the same file; else that one would be refused later and the

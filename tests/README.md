@@ -29,6 +29,8 @@
 | `key_paths.swift` | Swift key paths to stored and computed properties, compared with an Intel build |
 | `vectors.py`, `plain_ops.c`, `floats.c`, `fcmp.c`, `fpmix.c` | single instructions with random and special operands: translated and interpreted, the same answers |
 | `chains.py SEED` | 300 random programs of 6 to 40 instructions on the same registers, with branches and loops, likewise |
+| `fpmodes.py SEED [quiet]` | floating point: every form in nine modes with NaNs, infinities and the smallest numbers, likewise |
+| `metal.m` | graphics on a card that is not Apple's: shaders that read their target, the order of concurrent encoders |
 | `signal_vectors.c` | a signal handler changes a vector register in the middle of a loop |
 | `branches.c`, `pairs.c` | branches, loops and calls between blocks; pairs of registers |
 | `ahead.sh`, `ahead.py`, `crowd.c` | lists of blocks translated ahead: used, damaged, and what marking them costs threads |

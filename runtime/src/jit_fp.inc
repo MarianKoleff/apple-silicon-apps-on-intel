@@ -201,6 +201,18 @@ static bool t_fp_fast(tctx *t, uint32_t i, uint64_t pc)
         int a = vc_src(t, rn, dbl), b = vc_src(t, rm, dbl);
         bool sum = op == 2 || op == 3, div = op == 1;
         const bool both = vi_finite(t, rn, dbl) && vi_finite(t, rm, dbl);
+        /* nothing to ask of the operands or of the result: as below; else the result says it all (jit_vf.inc) */
+        const bool sure = both && !div && (sum ? t->vi[rn].lo >= add_lo && t->vi[rm].lo >= add_lo : t->vi[rn].lo + t->vi[rm].lo >= least && t->vi[rn].hi + t->vi[rm].hi + 2 < most);
+        if (!sure && vf_ready(t)) {
+            int d = vc_new(t);
+            vf_arith(t, i, ops[op & 3], false, dbl, true, VC_XMM(d), VC_XMM(a), VC_XMM(b));
+            if (op == 8) {
+                vconst(t, 11, dbl ? 0x8000000000000000ull : 0x80000000u, false);
+                x_sse_rr(&t->b, 0x66, 0xEF, 0, VC_XMM(d), 11);
+            }
+            vc_put(t, rd, d, dbl);
+            return true;
+        }
         int alo = t->vi[rn].lo, ahi = t->vi[rn].hi, blo = t->vi[rm].lo, bhi = t->vi[rm].hi;
         if (sum) {
             nj += vi_check(t, rn, a, dbl, add_lo, 0, &j[nj]);
@@ -232,8 +244,42 @@ static bool t_fp_fast(tctx *t, uint32_t i, uint64_t pc)
         cold_helper(t, i, j, nj, xb_len(&t->b));
         return true;
     }
+    if ((i & 0xFF200C00) == 0x1E200800 && BITS(i, 15, 12) >= 4 && BITS(i, 15, 12) < 8 && vf_ready(t)) {     /* FMAX FMIN FMAXNM FMINNM */
+        int a = vc_src(t, rn, dbl), b = vc_src(t, rm, dbl), d = vc_new(t);
+        vf_minmax(t, i, !BIT(i, 12), BIT(i, 13), dbl, true, VC_XMM(d), VC_XMM(a), VC_XMM(b));
+        vc_put(t, rd, d, dbl);
+        return true;
+    }
+    if ((i & 0xFF000000) == 0x1F000000 && vf_ready(t)) {                                   /* FMADD FMSUB FNMADD FNMSUB */
+        int a = vc_src(t, rn, dbl), b = vc_src(t, rm, dbl), c = vc_src(t, BITS(i, 14, 10), dbl), d = vc_new(t);
+        vf_fma(t, i, (uint8_t)(0xB8 | (BIT(i, 15) != BIT(i, 21)) << 2 | BIT(i, 21) << 1), dbl, true, VC_XMM(d), VC_XMM(a), VC_XMM(b), VC_XMM(c), VF_NAN | VF_TINY);
+        vc_put(t, rd, d, dbl);
+        return true;
+    }
+    if ((i & 0xFF200C00) == 0x1E200C00) {                         /* FCSEL */
+        const unsigned cond = BITS(i, 15, 12);
+        if (cond < 14) fl_load(t);
+        int s = vc_find(t, rm, dbl), q = vc_find(t, rn, dbl);
+        if (s >= 0) x_sse_rr(&t->b, 0x66, 0x7E, dbl, VC_XMM(s), RAX); else x_mov_ld(&t->b, dbl ? 8 : 4, RAX, VR(rm));
+        if (q >= 0) x_sse_rr(&t->b, 0x66, 0x7E, dbl, VC_XMM(q), RCX); else x_mov_ld(&t->b, dbl ? 8 : 4, RCX, VR(rn));
+        if (cond < 14) x_cmov_rr(&t->b, a64_cond_to_xcc(cond), 1, RAX, RCX); else x_mov_rr(&t->b, 1, RAX, RCX);
+        int d = vc_new(t);
+        x_sse_rr(&t->b, 0x66, 0x6E, dbl, VC_XMM(d), RAX);
+        vc_put(t, rd, d, dbl);
+        return true;
+    }
     if ((i & 0xFF207C00) == 0x1E204000) {
         unsigned op = BITS(i, 20, 15);
+        if (op >= 8 && op != 12 && op != 13 && op <= 15 && vf_ready(t)) {                  /* FRINT N P M Z X I */
+            static const uint8_t mode[8] = {8, 10, 9, 11, 0, 0, 4, 12};
+            int a = vc_src(t, rn, dbl), d = vc_new(t);
+            vf_begin(t, dbl, false, 1, (int[]){VC_XMM(a)});
+            x_sse3a_rri(&t->b, dbl ? 0x09 : 0x08, VC_XMM(d), VC_XMM(a), mode[op - 8]);     /* zero above stays zero */
+            vf_check(t, dbl, true, VC_XMM(d), VF_NAN);
+            vf_end(t, i);
+            vc_put(t, rd, d, dbl);
+            return true;
+        }
         if (op > 5 || ((op == 4 || op == 5) && (op == 4) == !dbl)) return false;
         int lo = t->vi[rn].lo, hi = t->vi[rn].hi, d;
         bool known = vi_known(t, rn, dbl);
@@ -249,6 +295,17 @@ static bool t_fp_fast(tctx *t, uint32_t i, uint64_t pc)
             } else x_sse_rr(&t->b, 0, 0x28, 0, VC_XMM(d), VC_XMM(a));
             vc_put(t, rd, d, dbl);
             if (known) { vi_set(t, rd, dbl, lo, hi); t->vi[rd].dep = dep; }
+            return true;
+        }
+        if (vf_ready(t) && !(op != 3 && known && lo >= (op == 4 ? -126 : least) && hi < V_ANY)) {
+            const bool narrow = op == 4;                          /* FSQRT, FCVT: only the narrower number can be tiny */
+            vf_begin(t, dbl, narrow, 1, (int[]){VC_XMM(a)});
+            d = vc_new(t);
+            x_sse_rr(&t->b, 0x66, 0xEF, 0, VC_XMM(d), VC_XMM(d));
+            x_sse_rr(&t->b, pfx, op == 3 ? 0x51 : 0x5A, 0, VC_XMM(d), VC_XMM(a));
+            vf_check(t, op == 3 ? dbl : op == 5, true, VC_XMM(d), narrow ? VF_NAN | VF_TINY : VF_NAN);
+            vf_end(t, i);
+            vc_put(t, rd, d, op == 3 ? dbl : op == 5);
             return true;
         }
         if (op == 3) {                                            /* FSQRT: a negative number gives a NaN */
@@ -281,11 +338,13 @@ static bool t_fp_fast(tctx *t, uint32_t i, uint64_t pc)
         if (!m) swap = 0;
         fl_clobber(t);
         int a = vc_src(t, rn, dbl), b = -1;
-        nj += vi_check(t, rn, a, dbl, least, 0, &j[nj]);
+        const bool fast = vf_ready(t) && !(vi_known(t, rn, dbl) && (BIT(i, 3) || vi_known(t, rm, dbl)));     /* UCOMIS is right for every number */
+        if (!fast) nj += vi_check(t, rn, a, dbl, least, 0, &j[nj]);
         if (!BIT(i, 3)) {
             b = vc_src(t, rm, dbl);
-            if (rm != rn) nj += vi_check(t, rm, b, dbl, least, 0, &j[nj]);
+            if (!fast && rm != rn) nj += vi_check(t, rm, b, dbl, least, 0, &j[nj]);
         }
+        if (fast) vf_begin(t, dbl, false, b < 0 || b == a ? 1 : 2, (int[]){VC_XMM(a), b < 0 ? 0 : VC_XMM(b)});
         size_t back = xb_len(&t->b);                              /* branches: compared again behind the interpreter */
         if (b < 0) x_sse_rr(&t->b, 0x66, 0xEF, 0, 0, 0);
         int xa = VC_XMM(a), xb = b < 0 ? 0 : VC_XMM(b);
@@ -302,6 +361,7 @@ static bool t_fp_fast(tctx *t, uint32_t i, uint64_t pc)
             x_mov_st(&t->b, 8, FLAGS, RAX);
             back = xb_len(&t->b);
         }
+        if (fast) vf_end(t, i);
         cold_helper(t, i, j, nj, back);
         return true;
     }

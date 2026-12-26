@@ -1119,7 +1119,8 @@ static bool gen_turn(void)
 #define RC_SLOTS 6                      /* host registers of the guest register cache (rc_host) */
 
 #define MAX_SIDES 6      /* LOCAL: conditional branches a block goes on behind (fetch_run) */
-#define MAX_COLD 56
+#define MAX_COLD 120
+#define MAX_VF 90         /* LOCAL: floating point with a part behind the block (jit_vf.inc) */
 #define MAX_HELPS 40     /* LOCAL: instructions of a block with their way to the interpreter behind it (jit_fp.inc) */
 #define VC_SLOTS 6
 #define VC_XMM(s) (2 + (s))
@@ -1198,23 +1199,27 @@ typedef struct {
     struct vloc *loc_v;                 /* as loc_map, for hao_jit_locate_vregs */
     xren ren;                           /* the xmm registers' names (hao/x86.h) */
     int fcmp_left, fcmp_idx;            /* branches to come that use the flags of an FCMP; where it is */
-    int ncold, nsides, nhelps;
+    int ncold, nsides, nhelps, nvf;
+    bool fpm;                           /* [rsp + 4] has vf_mode's bits */
     /* from here on not cleared (TCTX_CLEAR) */
     /* LOCAL: rarely run parts, written behind the block's own code (cold_parts) */
     struct cold_part { uint32_t site; int32_t at; uint8_t kind, idx, side, pos; bool fl, in; uint64_t target; } cold[MAX_COLD];
     struct { int8_t slot[32]; uint32_t regs[6]; } sides[2 * MAX_SIDES + 2];   /* the register cache at a COLD_SIDE */
     struct { uint32_t jump[4], back; struct { int8_t slot[32]; uint32_t regs[6]; } regs; int8_t vreg[VC_SLOTS]; uint8_t vdbl[VC_SLOTS], n; int8_t map[16]; } helps[MAX_HELPS];
+    struct vf_part { uint32_t slow, retry, jump[2]; int8_t op[3], tmp[2], res; uint8_t n, nj, nan; uint32_t after; bool dbl, pe, mode, restore, scalar; } vf[MAX_VF];
 } tctx;
 #define ST(x) do { if (!t->dry && !t->ahead) x++; } while (0)       /* ahead: several threads at once */
 
 #define TCTX_CLEAR offsetof(tctx, cold)
-enum { COLD_EXIT, COLD_SIDE, COLD_HELP };
+enum { COLD_EXIT, COLD_SIDE, COLD_HELP, COLD_VF };
 static void vc_reset(tctx *t);
 static int vc_new(tctx *t);
 static int vc_find(tctx *t, unsigned r, int dbl);
 static void vc_bind(tctx *t, unsigned r, int s, int dbl);
 static bool vc_keeps(tctx *t, uint32_t i);
 static bool t_fp_fast(tctx *t, uint32_t i, uint64_t pc);
+static bool t_vf(tctx *t, uint32_t i, uint64_t pc);
+static void vf_cold(tctx *t, uint32_t insn, int k, uint64_t pc);
 static void fcmp_branch(tctx *t, unsigned cond, uint64_t target);
 #define FCMP_POS(t) ((uint8_t)((t)->fcmp_left ? (t)->fcmp_idx : (t)->idx))   /* the instruction that runs again if this one is left */
 #define XR(n) xm(RBX, CPU_OFF_X(n))
@@ -1833,6 +1838,13 @@ static void cold_parts(tctx *t)
             vc_reset(t);
             continue;
         }
+        if (c->kind == COLD_VF) {
+            t->idx = c->idx;
+            vf_cold(t, c->site, c->side, t->first + 4u * c->idx);
+            rc_reset(t);
+            vc_reset(t);
+            continue;
+        }
         if (c->kind == COLD_SIDE) {
             rc_state regs;
             memcpy(&regs, &t->sides[c->side], sizeof regs);
@@ -1907,6 +1919,7 @@ static void helper(tctx *t, uint32_t insn, uint64_t pc, bool declined)
 #endif
     rc_reset(t);   /* the interpreter may write any register; the call clobbers r9-r11 */
     vc_reset(t);
+    t->fpm = false;
     fl_materialize(t);
     t->in_eflags = false;
     x_lea(&t->b, 1, RDI, xm(RBX, 0));
@@ -3127,7 +3140,9 @@ static bool t_fp_system(tctx *t, uint32_t i)
     if (key != 0xd53b4400u && key != 0xd51b4400u && key != 0xd53b4420u && key != 0xd51b4420u) return false;
     unsigned rt = BITS(i, 4, 0);
     xmem env = xm(RSP, 0), cw = xm(RSP, 4);
+    t->fpm = false;
     fl_clobber(t);
+    if (status) x_mov_mi(&t->b, 4, xm(RBX, offsetof(hao_cpu, fpsr_used)), 1);
     x_stmxcsr(&t->b, env);
     if (read && !status) {
         x_mov_ld(&t->b, 4, RAX, xm(RBX, offsetof(hao_cpu, fpcr)));
@@ -5059,6 +5074,7 @@ static void t_fma3(tctx *t, bool dbl, bool scalar, bool sub, bool negc, unsigned
     const int size = dbl ? 3 : 2, expmax = dbl ? 2047 : 255;
     const uint8_t op = (uint8_t)(0xB8 | (sub ? 4 : 0) | (negc ? 2 : 0) | (scalar ? 1 : 0));
     const xmem saved = MXCSR_SLOT, work = xm(RSP, 4);
+    t->fpm = false;
     size_t out[8], restore[8]; unsigned nout = 0, nrestore = 0;
     fl_clobber(t);
     x_mov_ld(&t->b, 4, RAX, xm(RBX, offsetof(hao_cpu, fpcr)));    /* the helper's FPCR contract */
@@ -5209,6 +5225,7 @@ static void t_vfp_fma(tctx *t, bool sub, unsigned rd, unsigned rn, unsigned rm, 
     x_sse_rr(&t->b, 0x66, 0x7E, 0, 3, RCX);                    /* guest RC, kept through TwoSum */
     size_t nearest = x_jrcxz8(&t->b);
     P(0xDF, 3, 2);
+    t->fpm = false;
     x_movd_st(&t->b, xm(RSP, 4), 3);
     x_ldmxcsr(&t->b, xm(RSP, 4));                                 /* RN for both pairs */
     x_patch8(&t->b, nearest, xb_len(&t->b));
@@ -5498,6 +5515,7 @@ static void vfp_half_round(tctx *t)
 }
 
 #include "jit-conversions.inc"
+#include "jit_vf.inc"
 #include "jit_fp.inc"
 #include "jit_simd.inc"
 
@@ -5559,6 +5577,7 @@ static void t_vfp_fma16(tctx *t, bool sub, unsigned rd, unsigned rn, unsigned rm
     x_stmxcsr(&t->b, MXCSR_SLOT);
     x_movd_ld(&t->b, 0, MXCSR_SLOT);
     vconst(t, 1, 0x6000, false); P(0xDF, 1, 0);
+    t->fpm = false;
     x_movd_st(&t->b, xm(RSP, 4), 1); x_ldmxcsr(&t->b, xm(RSP, 4)); /* RN for TwoSum */
     if (idx >= 0) vfp_half_widen_finite(t, 9, 9); /* one exact indexed multiplier */
     vzero(t, 11); vzero(t, 12);
@@ -5604,6 +5623,7 @@ static void t_vfp_fma16(tctx *t, bool sub, unsigned rd, unsigned rn, unsigned rm
     x_back(&t->b, loop); size_t again = jrcxnz32(t); x_patch32(&t->b, again, loop);
     P(0x6F, 0, 12); P(0x6D, 0, 0); P(0xEB, 12, 0);          /* combine pair flags */
     x_movd_ld(&t->b, 0, MXCSR_SLOT); P(0xEB, 0, 12);
+    t->fpm = false;
     x_movd_st(&t->b, xm(RSP, 4), 0); x_ldmxcsr(&t->b, xm(RSP, 4));
     vst(t, rd, 11, Q);
     size_t done = x_jmp32(&t->b);
@@ -5688,6 +5708,7 @@ static void t_vfp_arith16(tctx *t, int op, unsigned rd, unsigned rn, unsigned rm
     }
     P(0x6F, 0, 12); P(0x6D, 0, 0); P(0xEB, 12, 0);
     x_movd_ld(&t->b, 0, MXCSR_SLOT); P(0xEB, 0, 12);
+    t->fpm = false;
     x_movd_st(&t->b, xm(RSP, 4), 0); x_ldmxcsr(&t->b, xm(RSP, 4));
     vst(t, rd, 11, Q);
     size_t done = x_jmp32(&t->b);
@@ -6553,6 +6574,7 @@ static int translate_insn(tctx *t, uint32_t i, uint64_t pc)
     for (int s = 0; s < VC_SLOTS; s++) if (t->vreg[s] >= 0) live |= 1u << (2 + s);
     xren_next(&t->b, live);
     if (t->warm && !jit_disabled_native && (i & 0x5E000000) == 0x1E000000 && t_fp_fast(t, i, pc)) { ST(st_native); return 0; }
+    if (!jit_disabled_native && t_vf(t, i, pc)) { ST(st_native); return 0; }
     if (!t->warm || !vc_keeps(t, i)) vc_reset(t);
     if (!jit_disabled_native && (i & 0xFFFEFC00) == 0x9EAE0000) {  /* LOCAL: FMOV Xd, Vn.D[1] and Vd.D[1], Xn */
         unsigned d = BITS(i, 4, 0), n = BITS(i, 9, 5);
@@ -6833,7 +6855,8 @@ static void emit_block(tctx *t, uint64_t pc, const uint32_t *insns, int n)
     t->insns = insns;
     t->n = n;
     t->first = pc;
-    t->ncold = t->nsides = t->nhelps = t->fcmp_left = 0;
+    t->ncold = t->nsides = t->nhelps = t->nvf = t->fcmp_left = 0;
+    t->fpm = false;
     t->vneed = 0;
     t->b.ren = NULL;
     if (t->warm && (t->cpu & HAO_CPU_AVX2)) xren_init(&t->b, &t->ren, cpu_xm(RBX, CPU_OFF_V(0)).disp);
@@ -9852,6 +9875,7 @@ static void rt_bind(hao_cpu *c, uint64_t *jc, void *helper)
     c->rt_fused = (uint64_t)(uintptr_t)fused_stub;
     init_fcmp(c);
     c->fp_estimates = fp_estimates;
+    memcpy(c->fpk, vf_constants, sizeof c->fpk);
     c->rt_jc = (uint64_t)(uintptr_t)jc;
 }
 

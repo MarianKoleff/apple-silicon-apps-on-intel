@@ -51,17 +51,33 @@ Swift/AppKit app with FFmpeg, and a very large SwiftUI app, all on one Mac (iMac
 | A sandboxed app may do less than before | its maker's sandbox exceptions were dropped | 2.4.3 |
 | Video encoding with a quality fails | encoders of an Intel Mac take a data rate | 2.5 |
 
+## Graphics (Intel Macs with an AMD card)
+
+| Symptom | Cause | Fixed in |
+|---|---|---|
+| A 3D view or rendered picture is black, no error anywhere | a shader reads the target it draws into; macOS compiles that for an AMD card, but the value is always 0 | 4.1 |
+| Computing on the graphics card gives wrong or changing numbers | AMD's driver drops the order between concurrent compute encoders | 4.1 |
+
+## Installer
+
+| Symptom | Cause | Fixed in |
+|---|---|---|
+| "Working" for ever in part 3, with the installer from a downloaded image | macOS held back the download helper inside the image and waited for an answer | 4.1 |
+
 ## Speed
 
 | Symptom | Cause | Fixed in |
 |---|---|---|
 | One start in eight is ten times slower at everything threads do together | our own marks: a byte that all threads wrote | never released; `tests/crowd.c` |
+| Rendering or simulating is far slower than the rest of the app | the threads use "flush to zero"; vector instructions then had no fast form | 4.1 |
 | One program runs thirty times slower, for as long as macOS remembers its file; `crashes.log` says "runs many times slower" | the ARM part's signature was registered before the Intel part's. An app does not do that by itself; `hao PROGRAM` by hand did | 4.0 |
 
 Repair for the last one, if it ever shows again: give the file a new entry with the same content (`cp -cp F F.new && mv -f F.new F`), or restart the Mac.
 
 ## Limits
 
+- **Path tracing on an AMD card:** its maker dropped these cards, and AMD's compiler in macOS needs more than 15 minutes and 34 GB of memory for one of the large programs. It stays on the processor. See LEARNINGS.md, "Dead ends".
+- Graphics: shaders compiled ahead (`.metallib`) that read their target are not repaired, only those an app compiles from source. Tried on one card (Radeon Pro 5700 XT).
 - An ARM-only tool started by one of Apple's or another maker's Intel programs fails, unless that program is a shell, `env`, `nice` or `nohup` (from 2.3).
   Examples: `xargs`, `make`, an Intel Python; also `system()` and `popen()` inside the app.
 - Tools locked in with rules from a file or by name (`sandbox-exec -f`, `-n`) are not helped yet, only with rules given as text (`-p`). Inside such a lock an ARM-only tool must be started directly, not by another tool.

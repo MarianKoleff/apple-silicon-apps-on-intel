@@ -97,7 +97,7 @@ RT := src/ffi_bridge.c src/spawn_pref.c src/companions.c src/bridge.c src/macho.
 RT += src/swiftresult.c src/swiftvalue.c src/swiftschema.c src/swiftcall.c
 RT += src/async_contract.c src/valist_builder.c
 RT += src/metacount.c src/leaf.c src/swmd_runtime.c src/swmd_admit.c src/swmd_ready.c src/swmd_class.c src/swmd_region.c src/swmd_pack.c
-RT += src/aot_mapped_vm.c src/ioreg.c src/ids.c src/aot_use.c src/hostcpu.c src/pagesize.c src/defs.c src/machthread.c src/apilayout.c
+RT += src/aot_mapped_vm.c src/ioreg.c src/metal_gate.c src/ids.c src/aot_use.c src/hostcpu.c src/pagesize.c src/defs.c src/machthread.c src/apilayout.c
 RT += src/swiftvalue/Recipe.c src/swiftvalue/Enum.c src/swiftvalue/Common.c src/swiftvalue/Aggregate.c
 RT += src/swiftvalue/NativeLeaf.c src/swiftvalue/Tables.c src/swiftvalue/Facts.c
 RT_O := $(patsubst src/%.c,$(B)/%.o,$(RT)) $(B)/bridge_x86_64.o
@@ -112,7 +112,7 @@ FRONT_LD := -Wl,-rpath,@executable_path -Wl,-rpath,$(HAO_LIBDIR)
 FRONT_CFLAGS := $(ARCH) -O2 $(WARN)
 
 .PHONY: image-scan all test check test-guest oracle unit aot forktest jitlocktest bridgetest async-contract-test fuzz fuzz-smoke catalog-gate
-all: $(B)/libhaocore.a $(B)/libhao.dylib $(B)/hao $(B)/hao-stub $(B)/front/stub.o $(B)/libhao_codeid.a $(B)/libhao_swift_compat.dylib $(B)/libhao_shell.dylib
+all: $(B)/libhaocore.a $(B)/libhao.dylib $(B)/hao $(B)/hao-stub $(B)/front/stub.o $(B)/libhao_codeid.a $(B)/libhao_swift_compat.dylib $(B)/libhao_shell.dylib $(B)/libhao_metal.dylib
 
 $(MIN_STAMP):
 	@mkdir -p $(B)
@@ -131,6 +131,11 @@ $(B)/libhao_shell.dylib: src/shell_exec.c src/arm_program.h include/hao/path.h $
 
 $(B)/libhao_identity.dylib: src/process_identity.c src/arm_program.h include/hao/path.h src/oslog.c src/native_bundle_identity.c src/app_move.c include/hao/app_move.h include/hao/native_bundle.h include/hao/identity.h $(MIN_STAMP)
 	$(CC) $(FRONT_CFLAGS) -Iinclude -dynamiclib -install_name @rpath/libhao_identity.dylib -o $@ src/process_identity.c src/oslog.c src/native_bundle_identity.c src/app_move.c -lobjc -Wl,-U,_hao_cli_routed_start_version
+	codesign -s - -f $@
+
+# LOCAL ADDITION: brings Foundation and Metal, so only a program that asks for a graphics processor loads it (src/metal_gate.c)
+$(B)/libhao_metal.dylib: src/metal.m $(MIN_STAMP)
+	$(CC) $(FRONT_CFLAGS) -dynamiclib -fvisibility=hidden -install_name @rpath/libhao_metal.dylib -o $@ $< -framework Foundation -framework Metal
 	codesign -s - -f $@
 
 # Swift overlays are optional at runtime: do not link this into libhao or the

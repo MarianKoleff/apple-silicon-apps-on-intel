@@ -81,6 +81,10 @@ typedef struct hao_cpu {
     void    *thread;         /* 0x400: owning hao_thread */
     const uint8_t *fp_estimates; /* 0x408: exact reciprocal/rsqrt tables, runtime bound */
     uint64_t rt_fused;       /* 0x410: the fused import-call stub, called by a BL to an import stub (jit.c) */
+    uint32_t fpsr_used;      /* LOCAL 0x418: this thread has asked for or set its FPSR flags: only from then on IDC (and the absence of IXC
+                              * after a flush to zero) is kept exact by translated code (jit_vf.inc) */
+    uint32_t pad_;
+    uint64_t fpk[6][2];      /* LOCAL 0x420: constants of jit_vf.inc: float, double: all but the sign, the least normal, the greatest */
 } hao_cpu;
 
 #define CPU_OFF_X(n)   ((int32_t)(8 * (n)))

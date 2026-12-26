@@ -78,7 +78,7 @@ export PATH="$clt/usr/bin:$PATH" SDKROOT="$clt/SDKs/MacOSX.sdk"
 "$python" "$kit/tools/hao-embed" --in-place --public-entitlements-only --sandbox-exceptions --x86-cache "$host_cache" \
     --stub "$kit/bin/hao-stub" --bundle-runtime HaoRuntime "$target" || fail "hao-embed failed"
 /usr/bin/lipo -archs "$target" 2>/dev/null | grep -qw x86_64 || fail "no Intel part was added"
-for lib in libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib; do
+for lib in libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib libhao_metal.dylib; do
     [[ -f "$place/HaoRuntime/$lib" || ! -f "$kit/bin/$lib" ]] || cp "$kit/bin/$lib" "$place/HaoRuntime/"
 done
 link="$HOME/Library/Application Support/Intel-Hao-Xcode27/converter"   # see prepare-app.sh

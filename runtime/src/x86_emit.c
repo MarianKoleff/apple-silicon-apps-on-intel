@@ -183,6 +183,12 @@ static int ren_alloc(xbuf *b, uint32_t avoid)
     ren_note(b);
     return best;
 }
+int xren_spare(xbuf *b, int v)
+{
+    if (!b->ren) return v;
+    b->ren->map[v] = -1;
+    return b->ren->map[v] = (int8_t)ren_alloc(b, 0);
+}
 static bool ren_alone(const xren *r, int v)
 {
     for (int w = 0; w < 16; w++) if (w != v && r->map[w] == r->map[v]) return false;
@@ -197,6 +203,7 @@ static int ren_rd(xbuf *b, int v)
     r->used[r->map[v]] = ++r->tick;
     return r->map[v];
 }
+int xren_at(xbuf *b, int v) { return ren_rd(b, v); }
 /* the register for a new value of name v, made from register src (or -1) */
 static int ren_wr(xbuf *b, int v, int src)
 {
@@ -895,6 +902,31 @@ void x_vex_rrr(xbuf *b, int pp, uint8_t op, int dst, int a, int s)
     if (pp & ~3) { bad(b); return; }
     vex3(b, 1, pp, 0, op, dst, a, s);
 }
+void x_vex_rrm(xbuf *b, int pp, uint8_t op, int dst, int a, xmem m)      /* m: base and offset, the base below 8; map 1 */
+{
+    if ((pp & ~3) || !okreg(b, dst) || !okreg(b, a) || m.base < 0 || m.base > 7 || m.base == 4 || m.index >= 0) { bad(b); return; }
+    if (b->ren) {
+        a = ren_rd(b, a);
+        xren *r = b->ren;
+        int p = r->map[dst];
+        if (p == a || p < 0) {
+            if (p < 0 || (!r->frozen && (!ren_alone(r, dst) || r->full[p] || r->ckind[p]))) r->map[dst] = (int8_t)(p = ren_alloc(b, 1u << a));
+            else ren_kill(r, p);
+        } else p = ren_wr(b, dst, a);
+        r->used[p] = ++r->tick;
+        ren_note(b);
+        dst = p;
+    }
+    xb_u8(b, 0xC5);
+    xb_u8(b, (uint8_t)((dst < 8) << 7 | (~a & 15) << 3 | pp));
+    xb_u8(b, op);
+    xb_u8(b, (uint8_t)(0x80 | (dst & 7) << 3 | m.base));
+    xb_u32(b, (uint32_t)m.disp);
+}
+void x_vex_rrri(xbuf *b, int pp, uint8_t op, int dst, int a, int s, uint8_t imm) { x_vex_rrr(b, pp, op, dst, a, s); xb_u8(b, imm); }
+/* these two only with registers' own numbers (no xren): a shift by a count into another register; s where the top bits of m are set, else a */
+void x_vex_shift(xbuf *b, uint8_t op, int digit, int dst, int src, uint8_t imm) { if (b->ren) { bad(b); return; } enc_vex(b, 1, 1, 0, op, digit, dst, src); xb_u8(b, imm); }
+void x_vex_blend(xbuf *b, bool dbl, int dst, int a, int s, int m) { if (b->ren) { bad(b); return; } enc_vex(b, 3, 1, 0, dbl ? 0x4B : 0x4A, dst, a, s); xb_u8(b, (uint8_t)(m << 4)); }
 void x_vex38_rrr(xbuf *b, uint8_t op, int dst, int a, int s) { vex3(b, 2, 1, 0, op, dst, a, s); }
 void x_fma231(xbuf *b, uint8_t op, int w, int dst, int a, int s)
 {

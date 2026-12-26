@@ -86,6 +86,7 @@ static void trap_fenv(hao_thread *t, uint64_t which)
     hao_cpu *c = &t->cpu;
     uint32_t e = (uint32_t)c->x[0];
     uint64_t r = 0;
+    if (which == F_CLEAR || which == F_TEST || which == F_RAISE || which == F_GETFLAG || which == F_SETFLAG || which == F_HOLD) c->fpsr_used = 1;     /* not for a mere save and restore, as thread pools do */
     switch (which) {
     case F_GETROUND: r = a64_fpcr_read(c) & A_FE_RMODE; break;
     case F_SETROUND:                                  /* an invalid mode is returned unchanged */
