@@ -85,7 +85,7 @@ for f in j2 race churn announce mt al page_size pairs branches floats fcmp fpmix
 done; wait
 for f in *.embed; do [[ -f ${f%.embed}.ready ]] || { echo "FAIL  ${f%.embed} could not be prepared"; exit 1; }; done
 cp "$kit"/bin/libhao*.dylib HaoRuntime/; ln -sfn "$guest/guest-root" HaoRuntime/guest-root; ln -sfn "$guest/converter" HaoRuntime/converter
-mkdir -p tools/bin tools/share; echo data-ok > tools/share/d.txt; echo secret > secret.txt; arm tools/bin/tool clang -O1 "$t/arm_tool.c"   # stays ARM-only
+mkdir -p tools/bin tools/share; echo data-ok > tools/share/d.txt; echo secret > secret.txt; mkdir -p own/bin; ln -s ../../tools/bin/tool own/bin/python; arm tools/bin/tool clang -O1 "$t/arm_tool.c"   # stays ARM-only
 
 expect "generated code: rewritten, remapped, unmapped"    '^ALL OK' 30 ./j2
 expect "generated code: rewriting while another thread runs it" ' 0 stale' 20 ./race
@@ -193,6 +193,10 @@ stack_note() { env HOME="$w/home" perl -e 'alarm 40; exec @ARGV' ./deep_stack >/
     grep -q 'deep_stack.*stack nearly used up' "$h/crashes.log" && echo "ok    a thread that runs out of stack leaves a note" || echo "FAIL  no note about a full stack"; }
 later stack_note
 expect "ARM-only tool started by a shell script"           'agent exit 5' 40 env HOME="$w/home" ./spawn "$w/tools/bin/by_sh"
+o="$w/own/bin/python"
+expect "a tool hears by which link and name it was started" "^started as $o, executable_path=$o\$" 40 env HOME="$w/home" PATH="$w/own/bin:$PATH" ./spawn python where
+printf '#!/bin/sh\nexec python where\n' > tools/bin/by_name; chmod 755 tools/bin/by_name
+expect "a shell script starts it by its bare name"         "^started as $o, executable_path=$o\$" 40 env HOME="$w/home" PATH="$w/own/bin:$PATH" ./spawn "$w/tools/bin/by_name"
 expect "the same through env, zsh and another script"      'agent exit 5' 40 env HOME="$w/home" ./spawn "$w/tools/bin/by_env"
 wait; cat result.*; grep -q '^FAIL' result.* && fail=1
 key=$(grep -l "^$(cd "$w" && pwd -P)/" "$guest"/arm-programs/*/source 2>/dev/null); [[ -n "$key" ]] && rm -rf "$(dirname "${key:?}")"

@@ -1193,6 +1193,26 @@ static void electron_jitless(int *argc, char ***argv, char **envp)
     ++*argc;
 }
 
+/* LOCAL: this file is the prepared copy of an ARM-only tool (arm_program.h), and the caller says by which path the tool was started.
+ * Believed only if that leads to the tool this copy was made from (KEY/source): what a caller can do natively with a link. */
+static char program_place[1024];
+static void read_program_place(const char *file, bool ignore)
+{
+    const char *given = getenv("HAO_PROGRAM"), *k = strstr(file, "/arm-programs/"), *e = k ? strchr(k + 14, '/') : NULL;
+    char p[MAXPATHLEN], source[MAXPATHLEN], real[MAXPATHLEN];
+    if (!ignore && given && given[0] == '/' && strlen(given) < sizeof program_place && e &&
+        snprintf(p, sizeof p, "%.*s/source", (int)(e - file), file) < (int)sizeof p) {
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        ssize_t n = fd >= 0 ? read(fd, source, sizeof source - 1) : -1;
+        if (fd >= 0) close(fd);
+        if (n > 0) {
+            source[n] = 0;
+            if (hao_realpath(given, real) && !strcmp(real, source)) snprintf(program_place, sizeof program_place, "%s", given);
+        }
+    }
+    unsetenv("HAO_PROGRAM");
+}
+
 int hao_self_main(int argc, char **argv, char **envp, char **apple)
 {
     electron_jitless(&argc, &argv, envp);
@@ -1251,6 +1271,7 @@ int hao_self_main(int argc, char **argv, char **envp, char **apple)
     }
     unsetenv("HAO_SELF");
     unsetenv(HAO_TAG_ENV);
+    read_program_place(vpath[0] ? vpath : exe, setid);
     hao_opts_init(getenv("HAO_FLAGS"));
     if (pid1) pid1_report();
     /* exe is the path the exec was given, made absolute. What it names now
@@ -1427,7 +1448,7 @@ static int run_guest(const char *path, int fd, hao_slice *mapped, const char *ma
     hao_phase("load");
     /* PATH is absolute and unresolved, as dyld presents the main executable */
     extern char hao_guest_exec_path[1024], hao_guest_image_path[1024];
-    snprintf(hao_guest_exec_path, sizeof hao_guest_exec_path, "%s", path);
+    snprintf(hao_guest_exec_path, sizeof hao_guest_exec_path, "%s", program_place[0] ? program_place : path);   /* LOCAL: program_place */
     snprintf(hao_guest_image_path, sizeof hao_guest_image_path, "%s", real);
     /* native lookups on the main executable's header fall back to the guest's
      * mapped image (src/process_identity.c, linked by hao and hao-stub) */
@@ -1461,7 +1482,7 @@ static int run_guest(const char *path, int fd, hao_slice *mapped, const char *ma
     if (hao_opt.stats) { atexit(print_stats); extern void hao_nx_stats_atexit(void); hao_nx_stats_atexit(); }
 
     static char exe_path[1100];
-    snprintf(exe_path, sizeof exe_path, "executable_path=%s", path);
+    snprintf(exe_path, sizeof exe_path, "executable_path=%s", hao_guest_exec_path);
     g_apple[0] = exe_path;
 
     /* guest dylibs bottom-up, then the main executable */

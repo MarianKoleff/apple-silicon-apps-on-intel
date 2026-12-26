@@ -16,6 +16,10 @@
  * translator, so macOS refused it to the tool, which ended at once. arm_sandbox adds the right to read the translator and
  * Apple's ARM libraries, nothing else, and nothing to write. Only for rules given as text (-p).
  *
+ * The copy lies elsewhere, but the program must hear where it was started from: a Python in an environment of its own
+ * (bin/python, a link) finds its packages only so. HAO_PROGRAM tells it the path as the caller gave it; main.c checks that
+ * it leads to the original of this copy, removes it, and gives it out as macOS gives out the path of an exec.
+ *
  * Used by process_identity.c (libhao_identity) and shell_exec.c (libhao_shell). No malloc: a forked child may be here.
  * What cannot be prepared is started as given (the exec then fails as before).
  */
@@ -42,9 +46,10 @@
 
 #define ARM_SUPPORT "Library/Application Support/Intel-Hao-Xcode27"
 #define ARM_INSERT "DYLD_INSERT_LIBRARIES="
+#define ARM_PLACE "HAO_PROGRAM="
 
 typedef struct {
-    char out[PATH_MAX], line[PATH_MAX], insert[PATH_MAX + 32];
+    char out[PATH_MAX], line[PATH_MAX], insert[PATH_MAX + 32], place[PATH_MAX + 32];
     void *argv_map, *env_map, *rules_map;
     size_t argv_len, env_len, rules_len;
 } arm_exec;
@@ -191,8 +196,8 @@ static bool arm_runtime_rules(char *to, size_t size, size_t *at, const char *dir
            arm_rule(to, size, at, "file-read*", "subpath", p);
 }
 
-/* sandbox-exec's arguments with those rules after the app's own, and an ARM-only program as its prepared copy */
-static void arm_sandbox(arm_exec *x, char *const **av)
+/* sandbox-exec's arguments with those rules after the app's own, and an ARM-only program as its prepared copy; returns that program's own path */
+static const char *arm_sandbox(arm_exec *x, char *const **av)
 {
     char *const *a = *av;
     size_t c = 0, i = 1, rules_at = 0, two = 0;
@@ -200,16 +205,16 @@ static void arm_sandbox(arm_exec *x, char *const **av)
     while (a[c]) c++;
     while (i < c && a[i][0] == '-' && a[i][1]) {   /* as getopt reads "D:f:n:p:" */
         if (!strcmp(a[i], "--")) { i++; break; }
-        if (!strchr("Dfnp", a[i][1])) return;
+        if (!strchr("Dfnp", a[i][1])) return NULL;
         bool own = a[i][2] != 0;
-        if (!own && i + 1 >= c) return;
+        if (!own && i + 1 >= c) return NULL;
         if (a[i][1] == 'p') { rules = own ? a[i] + 2 : a[i + 1]; rules_at = i; two = own ? 0 : 1; }
         i += own ? 1 : 2;
     }
-    if (!rules || i >= c) return;
+    if (!rules || i >= c) return NULL;
     size_t len = strlen(rules), text = len + 8 * PATH_MAX, list = (c + 2) * sizeof(char *);
     char *m = mmap(NULL, list + text, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (m == MAP_FAILED) return;
+    if (m == MAP_FAILED) return NULL;
     char *to = m + list, dir[PATH_MAX];
     memcpy(to, rules, len);
     size_t at = len;
@@ -235,7 +240,7 @@ static void arm_sandbox(arm_exec *x, char *const **av)
                 if (snprintf(dir, sizeof dir, "%s/%s", up, in[k]) < (int)sizeof dir) ok = arm_runtime_rules(to, text, &at, dir);
         }
     }
-    if (!ok || at == len) { munmap(m, list + text); return; }
+    if (!ok || at == len) { munmap(m, list + text); return NULL; }
     char **v = (char **)(void *)m;
     size_t k = 0;
     for (size_t j = 0; j < c; j++) {
@@ -245,21 +250,52 @@ static void arm_sandbox(arm_exec *x, char *const **av)
     x->rules_map = m;
     x->rules_len = list + text;
     *av = v;
+    return copy != prog ? prog : NULL;
+}
+
+/* *EV with ENTRY, instead of any other that begins with NAME */
+static void arm_env(arm_exec *x, char *const **ev, char *entry, const char *name)
+{
+    size_t c = 0, k = 0, len = strlen(name);
+    while (*ev && (*ev)[c]) c++;
+    x->env_len = (c + 2) * sizeof(char *);
+    char **v = mmap(NULL, x->env_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (v == MAP_FAILED) return;
+    v[k++] = entry;
+    for (size_t j = 0; j < c; j++) if (strncmp((*ev)[j], name, len)) v[k++] = (*ev)[j];
+    x->env_map = v;
+    *ev = v;
+}
+
+/* PATH as the kernel would name it to the program: absolute, links kept */
+static bool arm_place(arm_exec *x, const char *path)
+{
+    size_t n = sizeof ARM_PLACE - 1;
+    memcpy(x->place, ARM_PLACE, n + 1);
+    if (path[0] != '/') {
+        if (!getcwd(x->place + n, PATH_MAX)) return false;
+        n += strlen(x->place + n);
+        while (path[0] == '.' && path[1] == '/') path += 2;
+        x->place[n++] = '/';
+    }
+    return strlcpy(x->place + n, path, sizeof x->place - n) < sizeof x->place - n;
 }
 
 /* What to execute instead of PATH, with changed *AV and *EV where needed. arm_exec_done releases X afterwards. */
 static const char *arm_exec_prepare(arm_exec *x, const char *path, char *const **av, char *const **ev)
 {
     int saved = errno;
-    bool shell = false;
+    bool shell = false, place = false;
     x->argv_map = x->env_map = x->rules_map = NULL;
     if (path && *av && !strcmp(path, "/usr/bin/sandbox-exec")) {
-        arm_sandbox(x, av);
+        const char *prog = arm_sandbox(x, av);
+        if (prog && arm_place(x, prog)) arm_env(x, ev, x->place, ARM_PLACE);
         errno = saved;
         return path;
     }
     const char *r = arm_program(path, x->out);
-    if (r == path) r = arm_shell(path, x, &shell);
+    if (r != path) place = arm_place(x, path);
+    else r = arm_shell(path, x, &shell);
     int fd = r == path && path && *av && access(path, X_OK) == 0 ? open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
     if (fd >= 0) {
         /* as the kernel runs a "#!" script: the interpreter, its one argument, the script, the arguments */
@@ -273,13 +309,14 @@ static const char *arm_exec_prepare(arm_exec *x, const char *path, char *const *
             if (*arg) { *arg++ = 0; arg += strspn(arg, " \t"); }
             for (char *e = arg + strlen(arg); e > arg && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r'); ) *--e = 0;
             const char *sub = *ip == '/' ? arm_program(ip, x->out) : ip;
-            if (sub == ip) sub = arm_shell(ip, x, &shell);
+            if (sub != ip) place = arm_place(x, ip);
+            else sub = arm_shell(ip, x, &shell);
             if (sub != ip) {
                 size_t c = 0;
                 while ((*av)[c]) c++;
                 x->argv_len = (c + 5) * sizeof(char *);
                 char **v = mmap(NULL, x->argv_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-                if (v == MAP_FAILED) shell = false;
+                if (v == MAP_FAILED) shell = place = false;
                 else {
                     size_t k = 0;
                     v[k++] = ip;
@@ -293,18 +330,8 @@ static const char *arm_exec_prepare(arm_exec *x, const char *path, char *const *
             }
         }
     }
-    if (shell) {
-        size_t c = 0, k = 0;
-        while (*ev && (*ev)[c]) c++;
-        x->env_len = (c + 2) * sizeof(char *);
-        char **v = mmap(NULL, x->env_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (v != MAP_FAILED) {
-            v[k++] = x->insert;
-            for (size_t j = 0; j < c; j++) if (strncmp((*ev)[j], ARM_INSERT, sizeof ARM_INSERT - 1)) v[k++] = (*ev)[j];
-            x->env_map = v;
-            *ev = v;
-        }
-    }
+    if (shell) arm_env(x, ev, x->insert, ARM_INSERT);
+    else if (place) arm_env(x, ev, x->place, ARM_PLACE);
     errno = saved;
     return r;
 }

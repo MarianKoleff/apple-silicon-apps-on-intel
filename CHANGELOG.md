@@ -2,6 +2,14 @@
 
 Converter and installer share one version number (`VERSION`). Raise it for every build that leaves this repository.
 
+## 4.1.4 (2026-12-27)
+
+- **Python tools that an app fetches find their packages** (`ModuleNotFoundError` right after a successful download). An ARM-only tool runs as a prepared copy from another folder, and asked macOS for its own path it got that folder. A Python in an
+  environment of its own (`bin/python` is a link, as `uvx`, `uv` and `venv` make it) recognises the environment only by that path. It went well when the app named the full path, because Python then looks there, and failed when it started plain
+  `python`. The tool now hears the path it was started by, as natively; only a path that leads to the original of the copy is believed.
+- Found with a connector of an Electron app that runs `uvx --from PACKAGE python -c ...`. Two new tests: started by bare name from the app, and from a shell script.
+- Existing apps need no new conversion.
+
 ## 4.1.3 (2026-12-26)
 
 - **Calls from an app into macOS cost less.** Nanoseconds on an iMac of 2020, before / now (native Intel): a CoreFoundation function 64 / 21 (4), retain and release 138 / 42 (18), making and freeing an object 322 / 124 (71), a message to an

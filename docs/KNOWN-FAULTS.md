@@ -36,6 +36,7 @@ Swift/AppKit app with FFmpeg, and a very large SwiftUI app, all on one Mac (iMac
 |---|---|---|
 | A Bun program stops at start | size of `__PAGEZERO`, gaps between parts of a program; from Bun 1.4.6: told 4 KB pages, built for 16 KB | 2.2, 3.3 |
 | A Go program hangs | no function list, rewritten function pointers, signal handlers that move the program | 2.2 |
+| `ModuleNotFoundError` for a package that `uvx` or `uv` has just installed | the tool is a prepared copy and heard the copy's path, so Python did not see its environment; only when started by its bare name | 4.1.4 |
 | Python packages fail to import | Python was told `x86_64` and fetched Intel packages | 2.2 |
 | `Bad CPU type in executable` | started through a shell script; Apple's shell cannot start an ARM program | 2.3 |
 | `cv2` does not load | a library without an end mark; no answer about DotProd | 2.3 |

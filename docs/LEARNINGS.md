@@ -209,6 +209,8 @@ Tried and dropped
 
 ## Processes
 
+- **A program asks where it is, and lives by the answer.** Our copy of a tool answered with the copy's folder. Same file, same content, all neighbours linked, and still wrong: Python finds its environment by the *link* it was started through. A
+  working case (full path given) hid it for weeks, because Python prefers `argv[0]` if that has a slash. Test every start three ways: full path, bare name through `PATH`, from a shell.
 - Chromium helpers call the sandbox first and load their large framework afterwards. Anything the translator needs from
   outside the app must be open before.
 - Converted apps must contain everything. A launcher around the app broke helpers, single-instance checks and Dock icons.
