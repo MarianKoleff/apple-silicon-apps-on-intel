@@ -2,6 +2,20 @@
 
 Converter and installer share one version number (`VERSION`). Raise it for every build that leaves this repository.
 
+## 4.1.3 (2026-12-26)
+
+- **Calls from an app into macOS cost less.** Nanoseconds on an iMac of 2020, before / now (native Intel): a CoreFoundation function 64 / 21 (4), retain and release 138 / 42 (18), making and freeing an object 322 / 124 (71), a message to an
+  object of macOS 68 / 44 (2), to the app's own object 35 / 26 (2), through `super` 87 / 50 (4). Three causes: every message left the translated code and came back; every call had all its registers searched for blocks, also `retain`; and for
+  each object the same question was asked several times.
+- **No more processor faults from numbers that look like addresses.** Swift passes two small numbers in one register; read as an address they point into empty space. The search for blocks tried each and took a fault, twice. Reading and writing JSON:
+  10,000 faults a second before, none now.
+- **What it does not change:** apps that mostly draw. An interface in SwiftUI or AppKit was already as fast as native (that work is macOS's own), and an Electron app starts and runs as before. An app gains where it calls macOS in small steps:
+  2 % for JSON in Swift.
+- New test `tests/messages.m` (59,000 checks: blocks as objects, exceptions through `super`, methods swapped later, faults inside macOS, signals at any moment). New measurements: `scripts/measure/crossings.m` (each kind of call),
+  `interface.swift` (an app's interface), `slow-mac.sh` (one report about a slow Mac and one app on it).
+- Not tried: the gain on the MacBook Pro of 2016.
+- Existing apps need no new conversion.
+
 ## 4.1.2 (2026-12-26)
 
 - **The converter no longer seems to hang at 36 %.** Some apps mark all their files as executable; the converter started a separate check for each of over a thousand texts and pictures, and showed nothing meanwhile. It now reads the first four bytes of each

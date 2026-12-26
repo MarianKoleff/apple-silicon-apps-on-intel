@@ -35,6 +35,7 @@
 | `signal_vectors.c` | a signal handler changes a vector register in the middle of a loop |
 | `branches.c`, `pairs.c` | branches, loops and calls between blocks; pairs of registers |
 | `ahead.sh`, `ahead.py`, `crowd.c` | lists of blocks translated ahead: used, damaged, and what marking them costs threads |
+| `messages.m` | messages and the Objective-C runtime's helpers where a shortcut could go wrong: blocks as objects, exceptions through `super`, `+initialize` that throws, methods swapped later, forwarding, faults inside macOS, signals at any moment |
 | `callbacks.py`, `pointers.m`, `no_table.c` | methods, blocks and functions handed to macOS; a library without a list of its functions |
 | `sysimage.c` | addresses and names in macOS's libraries as `dladdr` and `dlsym` give them |
 | `lockdown.c` | a tool that the app locks in with `sandbox-exec`: it runs, and may read and write nothing more |

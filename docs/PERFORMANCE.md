@@ -47,6 +47,24 @@ Copies of shared buffers in the card's memory, `scripts/measure/card_memory.m`, 
 
 A 3D app and an Electron app, which look after the card's memory themselves: the same time, the same pictures.
 
+## What 4.1.3 gained
+
+`scripts/measure/crossings.m`, nanoseconds per call, Core i9-10910:
+
+| | Intel | 4.1.2 | 4.1.3 |
+|---|---|---|---|
+| A function of the app | 1.1 | 3.3 | 3.1 |
+| Message to an object of the app | 2.0 | 35 | 26 |
+| Method of the app through `super` | 3.8 | 87 | 50 |
+| Message to an object of macOS (`-count`) | 1.7 | 68 | 44 |
+| `CFArrayGetCount` | 4.3 | 64 | 21 |
+| `CFRetain` and `CFRelease` | 18 | 138 | 42 |
+| `alloc`, `init`, `release` | 71 | 322 | 124 |
+| Block called by macOS | 15 | 232 | 245 |
+
+Whole programs, milliseconds, Intel / 4.1.2 / 4.1.3: 30 rows in SwiftUI laid out and drawn 81 / 81 / 82; 40 rows in AppKit 186 / 190 / 190; JSON in Swift 3.8 / 9.8 / 9.6. An Electron app: the same within 1 to 3 %. So calls were dear, but few apps
+spend their time on them.
+
 ## How to measure
 
 1. Copy the app: `cp -Rc /Applications/X.app /tmp/X.app`. Never measure or change the installed one, never open a copy that registers URL schemes or shares its settings with the real app.
@@ -63,6 +81,8 @@ A 3D app and an Electron app, which look after the card's memory themselves: the
 4. Look at every run, not only the median. One slow run in eight was a fault, not noise.
 5. Where does the time go? `scripts/build-profile.sh`, put `build/profile/libhao.dylib` into the copy, start it with stderr in a file, then `scripts/profile-report.py FILE`. It names the
    translator's functions, macOS's and the hot blocks. `HF` lines count processor faults by cause.
+   Single costs: `scripts/measure/crossings.m` (calls in both directions), `scripts/measure/interface.swift` (an interface without a window). Build them for both processors, run the ARM one with `build/kit/bin/hao`.
+   A slow Mac somewhere else: `scripts/measure/slow-mac.sh APP` writes one report (heat, memory, graphics, translated against native, the app at its start and in use).
 6. Which instructions have no fast form? `scripts/coverage.py APP` reads all its programs without running them; those in inner loops count most.
 
 ## How to change the translator without breaking it

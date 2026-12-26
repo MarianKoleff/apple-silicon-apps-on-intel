@@ -1230,6 +1230,44 @@ static bool plain_c(const char *gname, uint64_t native)
     return ok;
 }
 
+/* LOCAL: the same for functions of the Objective-C runtime and CoreFoundation whose parameters are objects, selectors, places and numbers.
+ * An app calls retain and release more than anything else. An object may be a guest block, which macOS must not get unprepared: `objects`
+ * are the registers to look at for one; then the call takes the general path (runtime.c native_from_code), with these registers as its
+ * mask. Not here: whatever takes a block as such, a function, or a value of a kind the caller chooses (CFArrayAppendValue, a dictionary's
+ * keys). A bool result is widened as the table of narrow results says (kind). Returns objects | 0x100, or 0. */
+static unsigned plain_object_c(const char *gname, uint64_t native)
+{
+    static const struct { const char *name; uint8_t objects, cf; } fns[] = {
+        {"_objc_retain", 1}, {"_objc_release", 1}, {"_objc_autorelease", 1}, {"_objc_retainAutorelease", 1},
+        {"_objc_autoreleaseReturnValue", 1}, {"_objc_retainAutoreleaseReturnValue", 1}, {"_objc_retainAutoreleasedReturnValue", 1},
+        {"_objc_unsafeClaimAutoreleasedReturnValue", 1}, {"_objc_claimAutoreleasedReturnValue", 1},
+        {"_objc_storeStrong", 2}, {"_objc_storeWeak", 2}, {"_objc_initWeak", 2}, {"_objc_loadWeak", 0}, {"_objc_loadWeakRetained", 0},
+        {"_objc_destroyWeak", 0}, {"_objc_copyWeak", 0}, {"_objc_moveWeak", 0},
+        {"_objc_autoreleasePoolPush", 0}, {"_objc_autoreleasePoolPop", 0}, {"_objc_sync_enter", 1}, {"_objc_sync_exit", 1},
+        {"_objc_alloc", 0}, {"_objc_allocWithZone", 0}, {"_objc_alloc_init", 0}, {"_objc_opt_new", 0}, {"_objc_opt_self", 1},
+        {"_objc_opt_class", 1}, {"_objc_opt_isKindOfClass", 1}, {"_objc_opt_respondsToSelector", 1},
+        {"_objc_getProperty", 1}, {"_objc_setProperty_atomic", 5}, {"_objc_setProperty_nonatomic", 5},
+        {"_objc_setProperty_atomic_copy", 5}, {"_objc_setProperty_nonatomic_copy", 5},
+        {"_object_getClass", 1}, {"_object_getClassName", 1}, {"_class_getName", 0}, {"_class_getSuperclass", 0}, {"_sel_registerName", 0},
+        {"_CFRetain", 1, 1}, {"_CFRelease", 1, 1}, {"_CFAutorelease", 1, 1}, {"_CFGetTypeID", 1, 1}, {"_CFHash", 1, 1}, {"_CFEqual", 3, 1},
+        {"_CFGetAllocator", 1, 1}, {"_CFArrayGetCount", 1, 1}, {"_CFArrayGetValueAtIndex", 1, 1}, {"_CFDictionaryGetCount", 1, 1},
+        {"_CFSetGetCount", 1, 1}, {"_CFStringGetLength", 1, 1}, {"_CFStringGetCharactersPtr", 1, 1}, {"_CFStringGetCStringPtr", 1, 1},
+        {"_CFAttributedStringGetLength", 1, 1}, {"_CFDataGetLength", 1, 1}, {"_CFDataGetBytePtr", 1, 1}, {"_CFRunLoopGetCurrent", 0, 1},
+        {"_CFRunLoopGetMain", 0, 1},
+    };
+    for (size_t k = 0; k < sizeof fns / sizeof *fns; k++) {
+        if (strcmp(gname, fns[k].name)) continue;
+        static const char cf[] = "/System/Library/Frameworks/CoreFoundation.framework/";
+        Dl_info di;
+        hao_crit_enter();
+        bool ok = dladdr((void *)(uintptr_t)native, &di) && di.dli_fname &&
+                  (fns[k].cf ? !strncmp(di.dli_fname, cf, sizeof cf - 1) : !strcmp(di.dli_fname, "/usr/lib/libobjc.A.dylib"));
+        hao_crit_leave();
+        return ok ? fns[k].objects | 0x100u : 0;
+    }
+    return 0;
+}
+
 static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao_if_view *v, const hao_if_rec *r, int tsrc,
                       char tkind, const char *tenc)
 {
@@ -1247,7 +1285,15 @@ static void make_plan(hao_plan *p, uint64_t native, const char *gname, const hao
     bool thunk = r && (r->flags & HAO_IFR_THUNK) && !hao_opt.no_thunks && hao_thunks_pair(v->str + r->thunk, &gh, &nh);
     if (r && (r->flags & HAO_IFR_THUNK) && !thunk) __atomic_fetch_add(&st_thunk_missing, 1, __ATOMIC_RELAXED);
     bool plain = !tsrc && !p->swiftcall && !p->swift_enum && plain_c(gname, native);
-    if (!tsrc && (plain || hao_swift_fixed_abi(gname))) {
+    unsigned objects = (!tsrc || (tsrc == HAO_BRS_NARROWRET && !tenc)) && !p->swiftcall && !p->swift_enum ? plain_object_c(gname, native) : 0;
+    if (objects) {
+        p->cls = HAO_BR_EXACT;
+        p->src = tsrc ? (uint8_t)tsrc : HAO_BRS_SWIFTABI;
+        p->kind = tkind;
+        p->flags |= HAO_PLAN_MASKED;
+        p->argmask = p->rawobjects = (uint8_t)objects;
+        p->raw = 1;
+    } else if (!tsrc && (plain || hao_swift_fixed_abi(gname))) {
         /* before the unit: a unit's argument mask for these may mark the caller's own
          * address as code, and a thunk in its place breaks the comparison */
         p->cls = HAO_BR_EXACT;

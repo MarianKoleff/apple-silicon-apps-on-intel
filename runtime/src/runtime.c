@@ -427,6 +427,7 @@ void hao_crit_leave(void)
 #define TRAP_SLOTS 65536
 static uint8_t *trap_base;
 static struct { const char *name; hao_trap_fn fn; uint64_t arg; } traps[TRAP_SLOTS];
+static uint8_t trap_direct[TRAP_SLOTS];   /* LOCAL: hao_trap_direct */
 static uint8_t trap_routed[TRAP_SLOTS];   /* HAO_BRIDGE_ROUTES: each trap's first call named once */
 static hao_gmap trap_index = HAO_GMAP_INIT(3, 2, 7, 17);   /* (fn, arg) -> slot */
 static uint32_t ntraps;
@@ -486,6 +487,13 @@ uint64_t hao_trap_address(const char *name, hao_trap_fn fn, uint64_t arg)
     if (warn && !__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED))
         fprintf(stderr, "hao: trap table full (%d): %s and later imports that need a trap abort if called\n", TRAP_SLOTS, name);
     return (uint64_t)(uintptr_t)(trap_base + 16 * slot);
+}
+
+/* LOCAL: a trap that translated code may run without leaving (native_from_code): one that is called very often, like a message */
+void hao_trap_direct(uint64_t pc)
+{
+    if (hao_is_trap(pc) && pc != (uint64_t)(uintptr_t)(trap_base + 16 * (TRAP_SLOTS - 1)))
+        __atomic_store_n(&trap_direct[(pc - (uint64_t)(uintptr_t)trap_base) / 16], 1, __ATOMIC_RELAXED);
 }
 
 uint8_t *const *hao_trap_base_slot(void) { return &trap_base; }   /* the probe stub's trap test (jit.c) */
@@ -1321,30 +1329,66 @@ static inline __attribute__((always_inline)) long raw_call(hao_seg *seg)
     uint64_t outer_target = t->native_target;
     t->native_target = c->pc;
     t->native_calls++;
+    char kind = seg->nc_plan->kind;   /* LOCAL: a bool result */
     if (hao_eh_guard_raw(seg, t, c, c->pc)) return 1;
+    if (kind) c->x[0] = hao_narrowret_extend(c->x[0], kind);
     t->native_target = outer_target;
     c->pc = c->x[30];
     return 0;
 }
 
-/* hao_native_from_code's work, and 2 when it did nothing: pc is no native target the cache knows */
+/* LOCAL: is one of these registers a block? */
+static inline bool hao_block_among(const hao_cpu *c, unsigned m)
+{
+    for (; m; m &= m - 1) if (hao_is_block_object(c->x[__builtin_ctz(m)])) return true;
+    return false;
+}
+
+/* LOCAL: native_step for a trap */
+static void trap_step(void *arg)
+{
+    hao_seg *seg = arg;
+    hao_thread *t = seg->t;
+    uint64_t pc = t->cpu.pc;
+    uint32_t k = t->step_n++ & (HAO_STEP_RING - 1);
+    t->step_ring[k].pc = pc;
+    t->step_ring[k].lr = t->cpu.x[30];
+    t->step_ring[k].x0 = t->cpu.x[0];
+    run_trap(t, pc);
+}
+
+/* hao_native_from_code's work, and 2 when it did nothing: pc is no native target the cache knows
+ * LOCAL: and no direct trap. Every Objective-C message is one. It left translated code, was classified by run_loop and came back in, about
+ * 20 ns more than what the message itself needs. What it runs is the same, inside the same guard: a first message may run the
+ * app's +initialize, and anything may throw. */
 static inline __attribute__((always_inline)) int native_from_code(hao_cpu *c)
 {
     hao_thread *t = c->thread;
     hao_seg *seg = t ? t->seg : NULL;
     uint64_t pc = c->pc, target, x1;
     const hao_plan *plan;
-    if (pc == HAO_RETURN_MAGIC || !seg || !ncache_get(t, pc, &target, &x1, &plan)) return 2;
-    c->host_scratch[HAO_SCRATCH_IN_GUEST] = 0;
-    if (x1) c->x[1] = x1;
-    c->pc = target;
-    seg->nc_hit = true;
-    seg->nc_plan = plan;
-    seg->nc_target = target;
-    seg->nc_key = 0;
-    bool raw = plan && plan->raw && !t->swift_values && !__builtin_expect(hao_bridge_counting, 0) && hao_verbose <= 2 &&
-               !__builtin_expect(hao_opt.metadata_count, 0);
-    long landed = raw ? raw_call(seg) : hao_eh_guard(native_step, seg, HAO_GUARD_NATIVE);
+    if (pc == HAO_RETURN_MAGIC || !seg) return 2;
+    long landed;
+    uint64_t trap = pc - (uint64_t)(uintptr_t)trap_base;
+    if (trap < HAO_TRAP_BYTES) {
+        if (!__atomic_load_n(&trap_direct[trap / 16], __ATOMIC_RELAXED)) return 2;
+        c->host_scratch[HAO_SCRATCH_IN_GUEST] = 0;
+        seg->nc_hit = false;
+        seg->nc_key = 0;
+        landed = hao_eh_guard(trap_step, seg, HAO_GUARD_NATIVE);
+    } else {
+        if (!ncache_get(t, pc, &target, &x1, &plan)) return 2;
+        c->host_scratch[HAO_SCRATCH_IN_GUEST] = 0;
+        if (x1) c->x[1] = x1;
+        c->pc = target;
+        seg->nc_hit = true;
+        seg->nc_plan = plan;
+        seg->nc_target = target;
+        seg->nc_key = 0;
+        bool raw = plan && plan->raw && !plan->redirect && !(plan->rawobjects && hao_block_among(c, plan->rawobjects)) && !t->swift_values && !__builtin_expect(hao_bridge_counting, 0) && hao_verbose <= 2 &&
+                   !__builtin_expect(hao_opt.metadata_count, 0);
+        landed = raw ? raw_call(seg) : hao_eh_guard(native_step, seg, HAO_GUARD_NATIVE);
+    }
     seg->nc_hit = false;
     t->cpu_saves_n = seg->cpu_saves_at_entry;   /* also when an exception skipped a callback's pop */
     if (t->seg != seg) {

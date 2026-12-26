@@ -266,6 +266,19 @@ void hao_run(hao_thread *t, const hao_cpu *outer);   /* outer: the caller's save
 uint64_t hao_call_guest(hao_thread *t, uint64_t fn, const uint64_t *args, int nargs);
 uint64_t hao_trap_address(const char *name, hao_trap_fn fn, uint64_t arg);
 bool hao_is_trap(uint64_t pc);
+void hao_trap_direct(uint64_t pc);   /* LOCAL */
+/* LOCAL: a is an object (or nil, or a tagged one) that macOS is about to look at itself: is it a block? */
+extern void *_NSConcreteStackBlock[], *_NSConcreteGlobalBlock[], *_NSConcreteMallocBlock[];
+static inline bool hao_isa_of_block(uint64_t isa)
+{
+    return isa == (uint64_t)(uintptr_t)_NSConcreteStackBlock || isa == (uint64_t)(uintptr_t)_NSConcreteGlobalBlock ||
+           isa == (uint64_t)(uintptr_t)_NSConcreteMallocBlock;
+}
+/* a Swift object may carry marks in its top bits (a fixed string has bit 63): not an address, so nobody's block */
+static inline bool hao_is_block_object(uint64_t a)
+{
+    return a - 4096 < 0x7ffffffff000ull - 4096 && !(a & 7) && hao_isa_of_block(*(const uint64_t *)(uintptr_t)a);
+}
 /* metacount.c (HAO_METADATA_COUNT): the Swift metadata entry point PC is (-1: none), and one request's answer */
 int hao_metacount_entry(uint64_t pc);
 void hao_metacount_note(int entry, uint64_t result);

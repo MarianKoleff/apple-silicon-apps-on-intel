@@ -2115,7 +2115,10 @@ static int msgsend(hao_thread *t, uint64_t kind)
     }
     if (r && !r->special && !r->fmtattr && !r->varsniff && !r->va_candidate && !r->va_list_arg && !r->enum_candidate && !r->fnret && r->simple) {
         /* LOCAL: nothing about this method needs more than its arguments prepared and its result widened: most messages */
-        hao_thunk_native_blocks_in(t, r->regs);
+        unsigned regs = r->regs & ~3u;   /* the selector is no block, and seldom the receiver */
+        if (hao_is_block_object((uint64_t)(uintptr_t)recv)) regs |= 1;
+        if (regs) hao_thunk_native_blocks_in(t, regs);
+        else hao_swift_objects_args(t);
         if (r->codeslots) hao_thunk_native_code_slots(t, r->codeslots);
         hao_native_invoke((uint64_t)(uintptr_t)imp, c, 16);
         record_result(c, r);
@@ -2378,6 +2381,7 @@ bool hao_objc_interpose(const char *name, uint64_t *addr)
     if (k < 0) return false;
     if (!sel_setarg) msgsend_init();
     *addr = hao_trap_address(name, trap_msgsend, (uint64_t)k);
+    hao_trap_direct(*addr);
     return true;
 }
 

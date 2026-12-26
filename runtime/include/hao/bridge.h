@@ -161,6 +161,7 @@ typedef struct hao_plan {
                                        * hao_swift_runtime_raw): C calling convention, integer arguments in x0-x5
                                        * and result in x0, nothing to convert; translated code calls it directly
                                        * (runtime.c hao_native_from_code) */
+    uint8_t rawobjects;               /* LOCAL: raw, unless one of these registers holds a block (bridge.c plain_object_c); kind: its narrow result */
     uint8_t swiftfn;                  /* 1: bound under a Swift mangled name (a guest function passed to it is a
                                        * Swift function value); kept by every later plan of the address */
     uint64_t sel;                     /* HAO_BRS_OBJCIMP: the selector the method was found by */

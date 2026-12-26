@@ -48,6 +48,14 @@ static void trap_regvar(hao_thread *t, uint64_t k)
     hao_cpu *c = &t->cpu;
     const regvar_ent *e = &regvars[k];
     uint64_t obj = c->x[e->reg], x[4], fn = atomic_load_explicit(&regvar_native[k], memory_order_acquire);
+    if (__builtin_expect(!hao_is_block_object(obj), 1)) {
+        /* LOCAL: a plain C call: nothing to prepare, and no register but x0 is touched */
+        c->x[0] = obj;
+        hao_swift_objects_args(t);
+        uint64_t r = ((uint64_t (*)(uint64_t))(uintptr_t)fn)(obj);
+        c->x[0] = e->result ? r : obj;
+        return;
+    }
     __typeof__(c->v[0]) v[4];
     memcpy(x, c->x, sizeof x);
     memcpy(v, c->v, sizeof v);
@@ -81,5 +89,6 @@ bool hao_regvar_interpose(const char *name, uint64_t *addr)
         atomic_store_explicit(&regvar_native[k], fn, memory_order_release);
     }
     *addr = hao_trap_address(regvars[k].name, trap_regvar, (uint64_t)k);
+    hao_trap_direct(*addr);
     return true;
 }

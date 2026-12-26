@@ -109,6 +109,17 @@ Tried and dropped
 - **Ask the object, not the documentation:** reflection says "reads" for a shader that casts const away; `heapTextureSizeAndAlign` is not for every texture; a forked child gets none of Metal's buffers.
 - **Our own calls go through our own hooks.** Allocating or copying inside the hook came back into it and waited for its own lock.
 
+### Calls into macOS, 4.1.3 (December 2026)
+
+- **Measure a whole program before you make a part of it fast.** Calls into macOS became two to three times faster, and an interface, a browser engine and JSON hardly noticed. The table of single costs looked like the answer; it was only an answer.
+- **A shortcut may decide less, never something else.** `retain` goes straight to macOS only if the object is no block (its first word says so); everything else takes the old way. The question costs a nanosecond, the full search cost forty.
+- **Do not remember methods ourselves.** macOS changes classes behind our back (key-value observing, categories), so `class_getMethodImplementation` is asked every time; it takes 3 ns.
+- **Numbers that look like addresses are not rare.** Two 32-bit numbers in one register give a new "page" for every value, so remembering pages never helped. Remember the empty stretch around it, as long as nothing was mapped since (`gap_ask`).
+- **A quick check that says "don't know" must pass on what it learned.** Ours met the fault, forgot it, and the full check met it again.
+- **Not every object is an address.** Swift marks objects in the top bits (a fixed string has bit 63). Our quick look at "the object's first word" crashed on them, and 77 tests passed all the same; reading the change once more found it. The test for
+  it (`marked` in `tests/messages.m`) calls the runtime's helpers as Swift for macOS 13 and later does.
+- A fault costs about 2 us on this iMac, not the 10 to 20 our notes said (that was under Rosetta). Measure before you count on a gain.
+
 - **The "executable" mark says nothing about a file.** An app had it on 1,035 files, 11 of them programs. Look at the first four bytes before starting a tool for a file. And a step that can be long on a slow Mac must show movement: somebody took this one for a hang.
 - **An app that is ended without a crash report: look for who ended it.** `log show` for the ten seconds around it, with `syspolicyd`, `CoreServicesUIAgent` and `amfid`. An installer that did not open on a patched Mac looked like a broken
   signature or our own fault; the log named a password question that this Mac cannot ask.

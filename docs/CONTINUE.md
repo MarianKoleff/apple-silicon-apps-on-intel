@@ -1,6 +1,6 @@
 # Continue here
 
-State of 26 December 2026, version 4.1.2. How to work on this, the rules and the map of the code: [../CLAUDE.md](../CLAUDE.md).
+State of 26 December 2026, version 4.1.3. How to work on this, the rules and the map of the code: [../CLAUDE.md](../CLAUDE.md).
 
 ## What is where
 
@@ -23,7 +23,8 @@ State of 26 December 2026, version 4.1.2. How to work on this, the rules and the
    **Older macOS, looked at but not tried:** all that our four libraries import is also in the SDK of macOS 15.4 (compared symbol by symbol), though they are built for 26.0. The tables of the translator already belong to another build than the Macs we use.
    Open: the ARM libraries are those of 26 and would have to be those of the older system; the Metal and Swift parts; `install.sh` only warns in its log on other versions, and the self-test comes after the 5.8 GB download. Needs an Intel Mac or a second volume with macOS 15.
 3. **Speed, ideas:** each process copies a library's code into memory of its own before checking it; one checked copy for all would save memory and time, but touches the protection above. Two searches of
-   a library's code at the start could become one. Callbacks could save fewer registers.
+   a library's code at the start could become one. Callbacks (232 ns) could save fewer registers.
+   On the MacBook of 2016 everything feels slow. Drawing is macOS's own work and calls are no longer dear, so look at the Mac first: `scripts/measure/slow-mac.sh` was written for that; its report is still missing.
 4. **Programs that still cannot start ARM-only tools:** `make`, `xargs`, `system()`, `popen()` and other makers' Intel programs.
 5. **Graphics:** tried with a Radeon Pro 5700 XT and, the graphics part alone, a Radeon Pro 450. Others (Vega, cards with 4 to 8 GB) are worth a run of `tests/metal.m`, `tests/metal_copies.m` and `scripts/measure/card_memory.m`.
    The copies on the card have not met a real app yet that needs them: the next graphics app that does not ask for `hasUnifiedMemory` is the test (`hao_metal_copies_stats` counts them).

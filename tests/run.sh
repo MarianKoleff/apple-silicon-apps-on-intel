@@ -44,7 +44,7 @@ arm segments clang -O1 "$t/segments.c" -Wl,-segaddr,__FAR,0x110000000; arm diver
 (command -v go >/dev/null && for o in go_tasks go_stripped; do f=(); [[ $o == go_stripped ]] && f=(-ldflags "-s -w")
     GOTOOLCHAIN=local GOFLAGS= GOARCH=arm64 CGO_ENABLED=0 go build ${f[@]+"${f[@]}"} -o $o "$t/go_tasks.go" && codesign -f -s - $o 2>/dev/null; done) &
 (echo '__attribute__((section("__TEXT,__text"),aligned(16384))) const char thing[16384] = "x"; void other(void) {}' > data_lib.c; echo 'int thing(const int *a, const int *b) { return *a - *b; }' > code_lib.c
-for f in data_lib code_lib; do arm $f.dylib clang -O1 -dynamiclib $f.c; done; arm pointers clang -O1 -fobjc-arc "$t/pointers.m" -framework Foundation
+for f in data_lib code_lib; do arm $f.dylib clang -O1 -dynamiclib $f.c; done; arm pointers clang -O1 -fobjc-arc "$t/pointers.m" -framework Foundation; arm messages clang -O2 -fno-objc-arc "$t/messages.m" -framework Foundation -L"$SDKROOT/usr/lib/swift" -lswiftCore
 for k in 1 2; do "$clt/usr/bin/python3" "$t/callbacks.py" $k 150 > callbacks_$k.m; arm callbacks_$k clang -O1 -fobjc-arc callbacks_$k.m -framework Foundation
 clang -w -O1 -fobjc-arc -arch x86_64 callbacks_$k.m -framework Foundation -o callbacks_${k}_native && ./callbacks_${k}_native > callbacks_$k.native; done) &
 (arm zone clang -O1 -fobjc-arc "$t/zone.m" -framework Foundation; arm zone2 clang -O1 -fobjc-arc "$t/zone2.m" -framework Foundation
@@ -79,7 +79,7 @@ wait
 # At most four at a time; results are printed in this order when all have ended
 room() { while (( $(jobs -rp | wc -l) >= 4 )); do sleep 0.05; done; }
 mkdir -p HaoRuntime; for f in floats fcmp fpmix plain_ops vectors fpmodes_noisy fpmodes_quiet chains_*[0-9]; do cp $f $f.plain; done
-for f in j2 race churn announce mt al page_size pairs branches floats fcmp fpmix plain_ops lockdown signal_vectors no_table damaged pointers callbacks_1 callbacks_2 zone zone2 zone_speed video_quality many_types many_key_paths async_long_O async_long_Onone deep_stack ring_O ring_Onone types_in_setup {enum_optionals,optionals_through}_{O,Onone} struct_results fork_run fork_exec spawn segments divert cxx sandbox float_literal dates async_values key_paths decode_optional missing_values machine features go_tasks go_stripped; do
+for f in j2 race churn announce mt al page_size pairs branches floats fcmp fpmix plain_ops lockdown signal_vectors no_table damaged pointers messages callbacks_1 callbacks_2 zone zone2 zone_speed video_quality many_types many_key_paths async_long_O async_long_Onone deep_stack ring_O ring_Onone types_in_setup {enum_optionals,optionals_through}_{O,Onone} struct_results fork_run fork_exec spawn segments divert cxx sandbox float_literal dates async_values key_paths decode_optional missing_values machine features go_tasks go_stripped; do
     [[ $f == go_* && ! -f $f ]] && continue
     room; (prepare $f; touch $f.ready) &
 done; wait
@@ -120,6 +120,7 @@ later one_bit
 expect "a library without a list of its functions"         '^no_table ok' 40 ./no_table
 expect "blocks translated ahead, and damaged lists of them" '^ahead ok' 200 "$t/ahead.sh" "$kit/bin/hao"
 expect "system libraries: addresses and names as dyld answers" 'wrong; [0-9]+ passed on, 0 wrong$' 60 ./sysimage
+expect "messages, retain counts, exceptions, faults, swapped methods" '^messages: [1-9][0-9]{4,} checks, 0 wrong' 60 ./messages
 expect "functions and blocks handed to macOS"              '^pointers: .* 0 wrong' 60 ./pointers ./data_lib.dylib ./code_lib.dylib
 expect "images start on 16 KB pages"                       'aligned 0 0' 10 ./al
 expect "lowest memory pages are reported as empty"          'lowest ok' 10 ./segments

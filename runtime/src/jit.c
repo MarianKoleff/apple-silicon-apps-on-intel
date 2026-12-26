@@ -9411,11 +9411,7 @@ static void build_stubs(void)
     x_mov_ri(&b, RCX, HAO_RETURN_MAGIC);                         /* a callback's end: run_loop's */
     x_alu_rr(&b, XCMP, 1, RAX, RCX);
     size_t magic = x_jcc8(&b, XCC_E);
-    x_mov_ri(&b, RCX, (uint64_t)(uintptr_t)hao_trap_base_slot()); /* a trap (a message send, ...): run_loop's */
-    x_mov_rr(&b, 1, RDI, RAX);
-    x_alu_rm(&b, XSUB, 1, RDI, xm(RCX, 0));
-    x_alu_ri(&b, XCMP, 1, RDI, (int32_t)HAO_TRAP_BYTES);
-    size_t trap = x_jcc8(&b, XCC_B);
+    /* LOCAL: a trap goes to hao_native_from_code as well: it runs messages, run_loop the others */
     x_lea(&b, 1, RDI, xm(RBX, 0));
     x_mov_ri(&b, RAX, (uint64_t)(uintptr_t)hao_native_from_code);
     x_call_r(&b, RAX);
@@ -9431,7 +9427,6 @@ static void build_stubs(void)
     x_jmp_m(&b, xm(RCX, 8));
     x_patch8(&b, leave, xb_len(&b));
     x_patch8(&b, magic, xb_len(&b));
-    x_patch8(&b, trap, xb_len(&b));
     x_mov_mi(&b, 8, xm(RBX, CPU_OFF_SCRATCH0), 0);
     x_mov_ri(&b, RAX, HAO_EXIT_BRANCH);
     x_jmp_m(&b, xm(RBX, CPU_OFF_RT_EXIT));
@@ -9471,11 +9466,6 @@ static void build_stubs(void)
     x_mov_ri(&b, RCX, HAO_RETURN_MAGIC);
     x_alu_rr(&b, XCMP, 1, RAX, RCX);
     size_t fmagic = x_jcc8(&b, XCC_E);
-    x_mov_ri(&b, RCX, (uint64_t)(uintptr_t)hao_trap_base_slot());
-    x_mov_rr(&b, 1, RDI, RAX);
-    x_alu_rm(&b, XSUB, 1, RDI, xm(RCX, 0));
-    x_alu_ri(&b, XCMP, 1, RDI, (int32_t)HAO_TRAP_BYTES);
-    size_t ftrap = x_jcc8(&b, XCC_B);
     x_lea(&b, 1, RDI, xm(RBX, 0));
     x_mov_ri(&b, RAX, (uint64_t)(uintptr_t)hao_native_fused);
     x_call_r(&b, RAX);
@@ -9488,7 +9478,6 @@ static void build_stubs(void)
     x_ret(&b);
     x_patch8(&b, fback, xb_len(&b));
     x_patch8(&b, fmagic, xb_len(&b));
-    x_patch8(&b, ftrap, xb_len(&b));
     fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 80};
     dx_count(&b, DX_FUSED_BACK);
     x_alu_ri(&b, XADD, 1, RSP, 16);
@@ -9496,7 +9485,10 @@ static void build_stubs(void)
     x_mov_ld(&b, 8, RAX, xm(RBX, CPU_OFF_PC));
     x_mov_rr(&b, 0, RDX, RAX);
     x_alu_ri(&b, XAND, 0, RDX, (int32_t)((HAO_JIT_JC_SLOTS - 1) << 2));
-    x_patch32(&b, x_jmp32(&b), probe_at);
+    x_mov_ld(&b, 8, RCX, xmi(R12, RDX, 2, 0));                   /* LOCAL: a message to the app's own method: translated already, mostly */
+    x_alu_rm(&b, XCMP, 1, RAX, xm(RCX, 0));
+    x_patch32(&b, x_jcc32(&b, XCC_NE), probe_at);
+    x_jmp_m(&b, xm(RCX, 8));
     x_patch8(&b, fleave, xb_len(&b));
     fr[nfr++] = (cfa_row){(uint32_t)(xb_len(&b) - fused_at), 80};
     x_alu_ri(&b, XADD, 1, RSP, 16);

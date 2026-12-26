@@ -245,6 +245,48 @@ static void unreadable_note(uint64_t *s, uint64_t a, uint64_t gen)
     __atomic_store_n(s, ((a >> 12) + 1) | (gen << 36), __ATOMIC_RELAXED);
 }
 
+/* LOCAL: empty stretches of the address space. Swift passes two 32-bit numbers in one register, and 204 and 0 so packed look like the
+ * address 0xcc00000000: another page for every number, so the table of pages never knew it, and each cost a fault, or two (the
+ * short scan below did not note it). Reading and writing JSON took 10,000 faults a second, of 2 us or more each. All of them lie between the
+ * program and the heap, where nothing is mapped. A stretch is kept in whole pieces of 4 GB: first | end << 15 | generation << 30 (28 bits),
+ * and holds while the generation is the same, as a page does; after a change the kernel is asked again (1 us), which cannot fault. */
+#define GAPS 4
+static uint64_t gaps[GAPS];
+static bool gap_ask(uint64_t a, uint64_t gen, uint64_t *slot)
+{
+    static const uint8_t wide[] = {10, 6, 3, 0};
+    uint64_t h = a >> 32;
+    for (unsigned k = 0; k < sizeof wide; k++) {
+        uint64_t lo = h >> wide[k] << wide[k], hi = 0x7fff;
+        mach_vm_address_t region = lo << 32;
+        mach_vm_size_t bytes = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t kr = mach_vm_region(mach_task_self(), &region, &bytes, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (kr == KERN_SUCCESS) hi = region < lo << 32 ? 0 : region >> 32;       /* it may begin below what was asked: then this piece is not empty */
+        else if (kr != KERN_INVALID_ADDRESS) return false;
+        if (hi > 0x7fff) hi = 0x7fff;
+        if (hi <= h) continue;
+        __atomic_store_n(slot, lo | hi << 15 | gen << 30, __ATOMIC_RELAXED);
+        return true;
+    }
+    __atomic_store_n(slot, 0, __ATOMIC_RELAXED);
+    return false;
+}
+/* Is nothing mapped around a? gen was read before. fresh: its read has just faulted */
+static bool in_gap(uint64_t a, uint64_t gen, bool fresh)
+{
+    static uint32_t next;
+    uint64_t h = a >> 32;
+    for (unsigned k = 0; k < GAPS; k++) {
+        uint64_t e = __atomic_load_n(&gaps[k], __ATOMIC_RELAXED), lo = e & 0x7fff, hi = e >> 15 & 0x7fff;
+        if (h - lo < hi - lo) return e >> 30 == gen || gap_ask(a, gen, &gaps[k]);
+    }
+    return fresh && gap_ask(a, gen, &gaps[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % GAPS]);
+}
+
 static bool mach_read(uint64_t a, uint64_t *w, unsigned n)
 {
     mach_vm_size_t copied = 0;
@@ -261,6 +303,7 @@ static bool read_words(const hao_thread *t, uint64_t a, uint64_t *w, unsigned n,
     /* before any read: a mapping made after it changes the generation the page is noted with */
     const uint64_t *g = hao_vm_gen;
     uint64_t gen = g ? __atomic_load_n(g, __ATOMIC_ACQUIRE) & ((1ull << 28) - 1) : 0;
+    if (mode == RW_SCAN && g && in_gap(a, gen, false)) return false;             /* LOCAL */
     for (unsigned k = 0; k < n; k++) {
         uint64_t f = a + 8 * k, *s = unreadable_slot(f), e = __atomic_load_n(s, __ATOMIC_RELAXED);
         if ((e & UR_PAGE) == (f >> 12) + 1) {
@@ -453,7 +496,11 @@ static inline bool scan_skip(const scan_ctx *s, uint64_t a)
     if (!s->probe) return false;
     uint64_t e = __atomic_load_n(unreadable_slot(a), __ATOMIC_RELAXED);
     if ((e & UR_PAGE) == (a >> 12) + 1) return e >> 36 == s->vm;     /* still unreadable: read_words' answer too */
-    return hao_probe_read8(a, &w) && !is_block_isa(w);
+    if (s->vm != UINT64_MAX && in_gap(a, s->vm, false)) return true;
+    if (hao_probe_read8(a, &w)) return !is_block_isa(w);
+    if (s->vm == UINT64_MAX) return false;
+    if (!in_gap(a, s->vm, true)) unreadable_note(unreadable_slot(a), a, s->vm);
+    return true;                                                     /* unreadable: nobody's block. Asking in full would fault again */
 }
 /* Which of the eight values at v can need anything at all: bit k. The tests that look at the value alone, two values at a time:
  * unaligned, below 4 GB (no guest image, stack or heap is there: the page zero of arm64 programs), above 2^47, in the shared cache,
