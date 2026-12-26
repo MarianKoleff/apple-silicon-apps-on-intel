@@ -96,7 +96,8 @@ Our changes to upstream are marked `LOCAL`; `git diff $(git rev-list --max-paren
 1. `scripts/build.sh`, then the four test scripts: `run.sh` first, `converter.sh`, `installer.sh` and `updates.sh` side by side.
 2. `VERSION`, an entry in `CHANGELOG.md` (what was wrong, for whom, how found), the row in KNOWN-FAULTS.md, and the lesson in LEARNINGS.md, **dead ends too**. Knowledge that is only in a chat is lost.
 3. `scripts/install-local.sh` puts it on this Mac and into all closed converted apps, without a new conversion. Permissions stay.
-4. Say honestly what was not tested.
+4. A release: `gh release create vX.Y.Z` with the `.dmg` from `dist/` and its SHA-256. `build.sh` stops if a file names folders of the Mac it was built on; look into the image all the same.
+5. Say honestly what was not tested.
 
 ## Which document when
 

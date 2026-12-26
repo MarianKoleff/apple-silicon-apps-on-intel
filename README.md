@@ -28,6 +28,13 @@ Good to know before you convert an app:
 - What depends on the maker's signature (iCloud, push messages, passkeys) can be missing. Copies cannot update themselves; new versions are saved in Downloads for converting.
 - Converted copies are for your own use on your own Mac; the app's licence still applies. Do not pass them on.
 
+## Install
+
+1. Download the disk image from [Releases](https://github.com/MarianKoleff/apple-silicon-apps-on-intel/releases/latest), open it and start the installer. It needs an Intel Mac with macOS 26 and about 10 GB of free space.
+2. The installer is not signed with a paid Apple developer account, so macOS stops it the first time. If you trust this project, allow it in System Settings > Privacy & Security > Open Anyway. Otherwise build it yourself, see below.
+3. It installs Apple's Command Line Tools if they are missing, downloads Apple's ARM system libraries (5.8 GB) and puts the converter into your Applications folder.
+4. Open **Apple Silicon App Converter** and drag an app into it.
+
 ## Parts
 
 | Part | What it does |
@@ -38,7 +45,7 @@ Good to know before you convert an app:
 
 ## Build
 
-There is no ready-made download yet. On an Intel Mac with macOS 26 and Apple's Command Line Tools:
+On an Intel Mac with macOS 26 and Apple's Command Line Tools:
 
 ```bash
 scripts/get-ipsw.sh    # once: a pinned, checksummed helper that fetches Apple's libraries

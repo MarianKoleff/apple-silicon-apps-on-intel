@@ -195,6 +195,8 @@ Tried and dropped
 
 - **An app's lock can shut out the translator.** Rules for `sandbox-exec` name the folders a tool needs on an ARM Mac. The crash report says it plainly ("file system sandbox blocked open()"), while the app only says that
   its tool failed. Let a real session of the app's agent run its tools before calling an app done; opening the app does not show it.
+- An app with an AI agent may mark every file that is new in the user's temporary folder as downloaded, also files of others. Tests that ran there at that moment were refused by Gatekeeper ("library load disallowed by system
+  policy", a warning on the screen). Run the tests with `TMPDIR` set to a folder of your own while such an app works; do not take the mark off to get past it.
 - `realpath` and `getcwd` fail in a process that may only see its own folder, although the file can be opened. Use `hao_realpath`. A tool that starts is not a tool that works: the libraries it loads later were the second fault.
 - **Refused without a question:** look for "Failed to get code requirements" in `tccd`'s log. macOS could not name the app, so it never asked
   (all converted apps before 2.5). `tests/named.c` shows the name. A permission switched on by hand hid this for a while.

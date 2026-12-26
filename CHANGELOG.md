@@ -10,6 +10,7 @@ Converter and installer share one version number (`VERSION`). Raise it for every
 - Inside such a lock `realpath` is refused, because it asks about every folder above a file. The translator then found neither the ARM libraries nor a tool's own (Python extensions). It now takes the path of the opened file, as
   macOS's loader does (`runtime/include/hao/path.h`).
 - Tools with ARM code only can be started that way, too.
+- The first version to download as a disk image. The translator no longer contains the paths of the Mac it was built on.
 - Found with an Electron app whose agent runs Python and FFmpeg. Existing apps need no new conversion.
 
 ## 4.0 (2026-12-26)
