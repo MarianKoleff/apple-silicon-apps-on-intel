@@ -189,18 +189,32 @@ embed_one() { # FILE: in the background, so that a cancelled conversion stops at
     [[ $r == 0 ]] && /usr/bin/lipo -archs "$target" 2>/dev/null | /usr/bin/grep -qw x86_64
 }
 
+# Programs begin with one of these numbers. Some apps mark all their files as executable, over a thousand texts and pictures: starting lipo
+# for each took from a quarter of a minute to minutes, and the window stood still. The first four bytes are read here, all in one go.
+maybe_programs() {
+    /usr/bin/find "$inner" -type f -perm +111 -print0 | "$python" -I -c '
+import sys
+for name in sys.stdin.buffer.read().split(b"\0"):
+    try:
+        with open(name, "rb") as f: magic = f.read(4)
+    except OSError: continue
+    if magic in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"): sys.stdout.buffer.write(name + b"\0")'
+}
 progress 0.36 "Looking for the programs in $name"
 inner_main="$inner/Contents/MacOS/$exe_name"
 programs=("$inner_main")
 while IFS= read -r -d '' f; do
     [[ "$f" == "$inner_main" || "$f" == "$runtime/"* ]] && continue
     is_arm_program "$f" && programs+=("$f")
-done < <(/usr/bin/find "$inner" -type f -perm +111 -print0)
+done < <(maybe_programs)
 
+# The bar follows the size of the programs, not their number: one of 350 MB takes longer than ten small ones.
+bytes() { /usr/bin/stat -f %z "$@" 2>/dev/null | /usr/bin/awk '{ s += $1 } END { printf "%.0f", s }'; }
+all=$(bytes "${programs[@]}"); past=0
 ok=0; failed=0; n=0
 for f in "${programs[@]}"; do
-    progress "$(part 0.45 0.97 "$n" "${#programs[@]}")" "Preparing program $((n + 1)) of ${#programs[@]}: $(basename "$f")"
-    n=$((n + 1))
+    progress "$(part 0.37 0.97 "$past" "$all")" "Preparing program $((n + 1)) of ${#programs[@]}: $(basename "$f")"
+    n=$((n + 1)); past=$((past + $(bytes "$f")))
     if embed_one "$f"; then ok=$((ok + 1)); continue; fi
     /usr/bin/tail -n 5 "$work/embed.log"
     if [[ "$f" == "$inner_main" ]]; then

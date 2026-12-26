@@ -39,6 +39,11 @@ codesign -f -s - "$t/Contents/Helpers/helper" "$t/Contents/Resources/bin/tool" "
 "$clt/usr/bin/clang" "$root/tests/sealed.c" -o "$w/sealed" -framework Security -framework CoreFoundation
 r=$(conv --out "$w/out" "$t"); c="$w/out/Tools.app"
 check "an app with helpers converts"         'prepared: 4, not prepared: 0' "$r"
+# every file marked as executable: a program is found by its content, also one with two ARM parts, and nothing else is taken for one
+m="$w/Marked.app"; ditto "$t" "$m"; for i in {1..300}; do echo "text $i" > "$m/Contents/Resources/$i.txt"; done; : > "$m/Contents/Resources/empty"
+"$clt/usr/bin/clang" -arch arm64 -arch arm64e -O1 "$w/t.c" -o "$m/Contents/Helpers/two parts" 2>/dev/null; "$clt/usr/bin/clang" -arch arm64 -dynamiclib -O1 "$w/t.c" -o "$m/Contents/Helpers/library.dylib"
+chmod -R a+x "$m"; codesign -f -s - "$m/Contents/Helpers/two parts" "$m/Contents/Helpers/library.dylib" "$m" 2>/dev/null
+check "finds the programs among many marked files" 'prepared: 5, not prepared: 0' "$(conv --out "$w/out" "$m")"
 check "macOS accepts its file list"          '^valid$' "$("$w/sealed" "$c")"
 check "and that of the app inside it"        '^valid$' "$("$w/sealed" "$c/Contents/Library/LoginItems/Inner.app")"
 "$clt/usr/bin/clang" "$root/tests/named.c" -o "$w/named" -framework Security -framework CoreFoundation

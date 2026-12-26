@@ -41,7 +41,7 @@
 | `damaged.c` | a signed library with one changed bit is refused |
 | `date_components.swift` | Swift functions with more than 16 stack arguments: dates, compared with an Intel build |
 
-`tests/converter.sh` checks the converter without its window (34 checks; `named.c` shows how macOS names the app). `tests/installer.sh` does a first installation
+`tests/converter.sh` checks the converter without its window (35 checks; `named.c` shows how macOS names the app). `tests/installer.sh` does a first installation
 in an empty home folder, with `fake-ipsw.sh` for the download (26 checks); `tests/installer.sh window` opens the window on it.
 Both need `dist/`.
 

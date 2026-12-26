@@ -2,6 +2,13 @@
 
 Converter and installer share one version number (`VERSION`). Raise it for every build that leaves this repository.
 
+## 4.1.2 (not released yet)
+
+- **The converter no longer seems to hang at 36 %.** Some apps mark all their files as executable; the converter started a separate check for each of over a thousand texts and pictures, and showed nothing meanwhile. It now reads the first four bytes of each
+  file and checks only programs. For an app of 790 MB: 0.1 seconds instead of 16 on a fast iMac, where an old MacBook Pro looked stuck. The programs found are the same.
+- The progress bar follows the size of the programs, not their number.
+- Existing apps need no new conversion.
+
 ## 4.1.1 (2026-12-26)
 
 - **Shared buffers get a copy in the graphics card's own memory** (`runtime/src/metal_copies.m`, `metal_writes.c`). Apple silicon has one memory, so programs made only for it keep everything in shared buffers. A card reads those over the
